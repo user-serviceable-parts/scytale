@@ -1,0 +1,29 @@
+name: SDE
+description: >-
+  Intel's Software Development Emulator in ~/sde, at the version and
+  hash the workflow pins in SDE_URL and SDE_SHA256, cached between
+  runs.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v6
+      id: cache
+      with:
+        path: ~/sde
+        key: sde-${{ env.SDE_SHA256 }}
+
+    - name: Fetch SDE
+      if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+      shell: sh
+      run: |
+        curl -sSfL -o sde.tar.xz "$SDE_URL"
+        echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c
+        mkdir -p ~/sde
+        tar -xJf sde.tar.xz -C ~/sde --strip-components=1
+        rm sde.tar.xz
+
+    - uses: actions/cache/save@v6
+      if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+      with:
+        path: ~/sde
+        key: sde-${{ env.SDE_SHA256 }}

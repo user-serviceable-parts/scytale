@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use scytale::features::Features;
 use scytale_acvp::suite::SUITES;
+use scytale_acvp::vendored::Share;
 
 /// What the environment asks of the check, read here, in the test,
 /// and nowhere in the crate itself.
@@ -20,6 +21,9 @@ struct Asked {
     /// `SCYTALE_DEFAULT_FEATURES`: the set a suite with no kernel of
     /// its own builds under; unset builds under the set detected.
     default: Option<Features>,
+    /// `SCYTALE_SHARE`: `k/n`, the share of each suite's units to
+    /// answer; unset or empty answers them all.
+    share: Option<Share>,
 }
 
 fn asked() -> &'static Asked {
@@ -33,6 +37,15 @@ fn asked() -> &'static Asked {
                 panic!("SCYTALE_DEFAULT_FEATURES: {text:?}")
             })
         }),
+        // Empty is unset, so CI can pass a matrix value that some
+        // rows lack.
+        share: std::env::var("SCYTALE_SHARE")
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                text.parse()
+                    .unwrap_or_else(|e| panic!("SCYTALE_SHARE: {e}"))
+            }),
     })
 }
 
@@ -42,9 +55,13 @@ fn asked() -> &'static Asked {
 fn check(name: &str, directory: &str) {
     let asked = asked();
     let kernels = asked.kernels.as_deref();
-    if let Err(e) =
-        scytale_acvp::vendored::check(name, directory, kernels, asked.default)
-    {
+    if let Err(e) = scytale_acvp::vendored::check(
+        name,
+        directory,
+        kernels,
+        asked.default,
+        asked.share,
+    ) {
         panic!("{e}");
     }
 }
