@@ -548,7 +548,7 @@ predictable branch.
 Which implementation that is is not a choice a caller makes. The
 implementations are private: hardware instructions where the processor
 has them, otherwise constant-time portable code. There is a
-table-driven AES in the crate that is about seventy percent faster
+table-driven AES in the crate that is about eighty percent faster
 than the constant-time portable one, and it is not chosen unless the
 program asks, because it indexes tables with bytes derived from the
 key and so leaks the key to an attacker who can measure cache timing.
