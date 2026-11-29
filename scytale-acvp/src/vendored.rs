@@ -154,8 +154,9 @@ pub struct Unit {
     pub case: Option<usize>,
     /// What the unit is expected to cost, in ordinary cases' worth;
     /// see `weight` below. It steers the order the workers take the
-    /// units in, and nothing else, so an estimate off by some factor
-    /// costs time, never coverage.
+    /// units in and the share each falls in, see [`Share`], and
+    /// nothing else, so an estimate off by some factor costs time,
+    /// never coverage.
     pub weight: u64,
 }
 
@@ -424,6 +425,58 @@ pub fn kernels(
 /// for a group the driver skipped, or what went wrong.
 type Outcome = Result<Option<usize>, String>;
 
+/// The `k`th of `n` shares of each suite's units, `k` from one, so
+/// that a suite too long for one machine can be spread over several,
+/// each answering its share. A partial run has no minimum to meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Share {
+    k: usize,
+    n: usize,
+}
+
+impl Share {
+    /// Fails unless `1 <= k <= n`.
+    pub fn try_new(k: usize, n: usize) -> Result<Self, Error> {
+        if k == 0 || k > n {
+            return Err(Error::new(format!("share {k} of {n}")));
+        }
+        Ok(Share { k, n })
+    }
+}
+
+impl std::str::FromStr for Share {
+    type Err = Error;
+
+    /// `k/n`, as `1/3`.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let bad = || Error::new(format!("{text:?}: not a share, as 1/3"));
+        let (k, n) = text.split_once('/').ok_or_else(bad)?;
+        let k = k.trim().parse().map_err(|_| bad())?;
+        let n = n.trim().parse().map_err(|_| bad())?;
+        Share::try_new(k, n)
+    }
+}
+
+/// Which share, from zero, each unit of `all` falls in when dealt to
+/// `n` shares: heaviest first, each to the share lightest so far, the
+/// first of those on a tie. The weights are what one machine is
+/// expected to spend, so the shares end at about the same time; the
+/// deal depends on nothing but the vectors, so every machine deals
+/// alike.
+fn deal(all: &[Unit], n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    // Stable, so units of a weight go in the vectors' order.
+    order.sort_by_key(|&u| std::cmp::Reverse(all[u].weight));
+    let mut load = vec![0u64; n];
+    let mut share = vec![0; all.len()];
+    for u in order {
+        let lightest = (0..n).min_by_key(|&s| load[s]).unwrap_or(0);
+        load[lightest] += all[u].weight;
+        share[u] = lightest;
+    }
+    share
+}
+
 /// One unit of `all` to answer under one kernel: their indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Task {
@@ -534,6 +587,8 @@ fn answer_all(
 /// and under an emulator the choice is time. QEMU runs the RISC-V
 /// vector instructions through helpers, and SHA-256 on the vector
 /// kernel measured nearly twice as slow there as on the scalar one.
+/// `share` answers only that share of the units, and `None` all of
+/// them.
 ///
 /// The kernels run at once, each unit building through its kernel's
 /// [`Profile`], so suites may be checked from several threads at
@@ -543,6 +598,7 @@ pub fn check(
     directory: &str,
     selected: Option<&[String]>,
     default: Option<Features>,
+    share: Option<Share>,
 ) -> Result<(), Error> {
     let s = SUITES
         .iter()
@@ -552,6 +608,12 @@ pub fn check(
     let doc = vendored(suite);
     let types = kernels_tested(suite)?;
     let all = units(s, &doc);
+    let dealt = share.map(|share| (share, deal(&all, share.n)));
+    let mine = |unit: usize| {
+        dealt
+            .as_ref()
+            .is_none_or(|(share, of)| of[unit] + 1 == share.k)
+    };
     let hardware = features::detected();
     let kernels = kernels(&types, &doc, &all);
     // Each kernel's name, and its profile if it is to run or else
@@ -586,7 +648,11 @@ pub fn check(
         };
         match built {
             Ok(profile) => {
-                tasks.extend(list.iter().map(|&unit| Task { kernel: k, unit }));
+                tasks.extend(
+                    list.iter()
+                        .filter(|&&unit| mine(unit))
+                        .map(|&unit| Task { kernel: k, unit }),
+                );
                 profiles.push(profile);
                 states.push(None);
             }
@@ -866,5 +932,75 @@ mod tests {
         let got = units(signing, &doc);
         assert_eq!(got.len(), 2);
         assert!(got.iter().all(|u| u.suite == signing && u.case.is_some()));
+    }
+
+    #[test]
+    fn shares_parse_as_k_of_n() {
+        assert_eq!("2/3".parse::<Share>().ok(), Share::try_new(2, 3).ok());
+        assert_eq!(" 1 / 1 ".parse::<Share>().ok(), Share::try_new(1, 1).ok());
+        for bad in ["", "3", "0/3", "4/3", "1/0", "a/3", "1/3/5"] {
+            assert!(bad.parse::<Share>().is_err(), "{bad:?}");
+        }
+    }
+
+    /// Units of `weights`, a case each of one group.
+    fn weighed(weights: &[u64]) -> Vec<Unit> {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(case, &weight)| Unit {
+                suite: 0,
+                group: 0,
+                case: Some(case),
+                weight,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_deal_puts_every_unit_in_one_share() {
+        let all = weighed(&[5, 1, 9, 3, 3, 7, 2, 8, 1, 4]);
+        for n in 1..=4 {
+            let of = deal(&all, n);
+            assert_eq!(of.len(), all.len());
+            assert!(of.iter().all(|&s| s < n));
+            // Each unit is in exactly one share, so the shares
+            // together answer each exactly once.
+            let counted: usize =
+                (0..n).map(|s| of.iter().filter(|&&o| o == s).count()).sum();
+            assert_eq!(counted, all.len());
+        }
+    }
+
+    #[test]
+    fn a_deal_balances_the_weights() {
+        // Eight heavy trees and many light ones, as LMS key
+        // generation has.
+        let mut weights = vec![11_306; 8];
+        weights.extend([2_506; 3]);
+        weights.extend([3_293; 3]);
+        weights.extend([50; 50]);
+        let all = weighed(&weights);
+        let n = 3;
+        let of = deal(&all, n);
+        let load: Vec<u64> = (0..n)
+            .map(|s| {
+                (0..all.len())
+                    .filter(|&u| of[u] == s)
+                    .map(|u| all[u].weight)
+                    .sum()
+            })
+            .collect();
+        let heaviest = weights.iter().copied().max().unwrap_or(0);
+        let (most, least) = (load.iter().max(), load.iter().min());
+        assert!(most.zip(least).is_some_and(|(m, l)| m - l <= heaviest));
+    }
+
+    #[test]
+    fn a_deal_depends_only_on_the_weights() {
+        let all = weighed(&[4, 4, 4, 1, 1]);
+        assert_eq!(deal(&all, 2), deal(&all, 2));
+        // Heaviest first, ties in order, each to the lightest share.
+        assert_eq!(deal(&all, 2), vec![0, 1, 0, 1, 1]);
     }
 }

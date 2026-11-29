@@ -64,7 +64,11 @@ is how a run on one machine names the kernels another must run.
 `SCYTALE_DEFAULT_FEATURES` names the set a suite with no kernel of
 its own builds under, in place of the set detected: such a suite
 tests no kernel, so under an emulator CI keeps it off the RISC-V
-vector instructions, which QEMU runs slowly.
+vector instructions, which QEMU runs slowly. `SCYTALE_SHARE`, as
+`1/3`, answers one of that many shares of each suite's cases, dealt
+by their expected cost so the shares take about as long, which is
+how CI spreads a suite too long for one machine over several; a
+partial run is not held to the suite's minimum.
 The work is cut into cases, and a suite's kernels run at once: the
 cases of every kernel go to one pool, heaviest first, spread over
 the cores, and while it runs a line a minute says how far it has

@@ -41,7 +41,7 @@ jobs:
           - arch: x86-64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - arch: arm64
+          - arch: aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           # The RISE runner is off until the RVA23 machines arrive:
@@ -125,29 +125,11 @@ jobs:
       # SDE is Intel's, pinned by version and hash and fetched only
       # when the runner lacks something; the cache keeps the download
       # between runs.
-      - uses: actions/cache/restore@v6
-        id: sde
+      - uses: ./.github/actions/sde
         if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' }}
-        with:
-          path: ~/sde
-          key: sde-${{ env.SDE_SHA256 }}
-
-      - name: Fetch SDE
-        if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' && steps.sde.outputs.cache-hit != 'true' }}
-        run: |
-          curl -sSfL -o sde.tar.xz "$SDE_URL"
-          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c
-          mkdir -p ~/sde
-          tar -xJf sde.tar.xz -C ~/sde --strip-components=1
-
-      - uses: actions/cache/save@v6
-        if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' && steps.sde.outputs.cache-hit != 'true' }}
-        with:
-          path: ~/sde
-          key: sde-${{ env.SDE_SHA256 }}
 
       - name: Install QEMU
-        if: ${{ matrix.arch == 'arm64' && steps.native.outputs.missing != '' }}
+        if: ${{ matrix.arch == 'aarch64' && steps.native.outputs.missing != '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
@@ -163,7 +145,7 @@ jobs:
           name=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
           case ${{ matrix.arch }} in
               x86-64) runner="$HOME/sde/sde64 -future --" ;;
-              arm64) runner="qemu-aarch64 -cpu max" ;;
+              aarch64) runner="qemu-aarch64 -cpu max" ;;
           esac
           export "CARGO_TARGET_${name}_RUNNER=$runner"
           cargo test --release -p scytale --lib kernels:: -- --nocapture \
@@ -211,7 +193,7 @@ jobs:
           - arch: x86-64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - arch: arm64
+          - arch: aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     steps:
@@ -253,29 +235,14 @@ jobs:
               || true) | awk '{print $1}' | tr '\n' ' ')
           echo "missing=$missing" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/restore@v6
-        id: sde
+      # SDE is Intel's, pinned by version and hash and fetched only
+      # when the runner lacks something; the cache keeps the download
+      # between runs.
+      - uses: ./.github/actions/sde
         if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' }}
-        with:
-          path: ~/sde
-          key: sde-${{ env.SDE_SHA256 }}
-
-      - name: Fetch SDE
-        if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' && steps.sde.outputs.cache-hit != 'true' }}
-        run: |
-          curl -sSfL -o sde.tar.xz "$SDE_URL"
-          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c
-          mkdir -p ~/sde
-          tar -xJf sde.tar.xz -C ~/sde --strip-components=1
-
-      - uses: actions/cache/save@v6
-        if: ${{ matrix.arch == 'x86-64' && steps.native.outputs.missing != '' && steps.sde.outputs.cache-hit != 'true' }}
-        with:
-          path: ~/sde
-          key: sde-${{ env.SDE_SHA256 }}
 
       - name: Install QEMU
-        if: ${{ matrix.arch == 'arm64' && steps.native.outputs.missing != '' }}
+        if: ${{ matrix.arch == 'aarch64' && steps.native.outputs.missing != '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
@@ -288,7 +255,7 @@ jobs:
           name=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
           case ${{ matrix.arch }} in
               x86-64) runner="$HOME/sde/sde64 -future --" ;;
-              arm64) runner="qemu-aarch64 -cpu max" ;;
+              aarch64) runner="qemu-aarch64 -cpu max" ;;
           esac
           export "CARGO_TARGET_${name}_RUNNER=$runner"
           # Only the suites that own those kernels: each test reads its
@@ -318,27 +285,41 @@ jobs:
   # uses, so every RISC-V kernel answers the vectors that test it.
   # Under emulation that is too long for one job, so the suites are
   # spread over the jobs here by test name, the heavy ones apart. A
-  # job is done no earlier than its longest case, and the tallest LMS
-  # tree is one case of some twenty-five minutes on one core.
+  # job is done no earlier than its longest unit, and the tallest LMS
+  # trees are units of some forty minutes on one core.
   #
-  # The container is for its QEMU, as below. The arm64 runners are
-  # an experiment: on the x86-64 pool two or three jobs a run took
+  # On arm runners: on the x86-64 pool two or three jobs a run took
   # three times as long as the same jobs in other runs, every suite
   # and the compile alike, which the steps around the test measure.
+  # Ubuntu 26.04, for a QEMU new enough to report the extensions.
   acvp-samples-emulated:
     name: test (riscv64, max, acvp samples, ${{ matrix.part }})
-    runs-on: ubuntu-24.04-arm
-    container: debian:trixie
+    runs-on: ubuntu-26.04-arm
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The session's tree, one case of some twenty-five minutes
-          # on one core, beside the light suites, which the other
-          # three cores finish within it.
-          - part: lms keygen, sha3-224, sha2-224, kdf, the rest
+          # The session's key generation: sixty-four trees, which
+          # keep four cores busy for some forty-five minutes, so they
+          # are dealt to three jobs by SCYTALE_SHARE.
+          - part: lms keygen session, 1 of 3
+            filter: --exact acvp_samples::lms_keygen_session_788050
+            share: 1/3
+          - part: lms keygen session, 2 of 3
+            filter: --exact acvp_samples::lms_keygen_session_788050
+            share: 2/3
+          - part: lms keygen session, 3 of 3
+            filter: --exact acvp_samples::lms_keygen_session_788050
+            share: 3/3
+          # The session's signing: its tallest tree is one unit of
+          # some forty minutes on one core, since a group's cases
+          # share the key it makes, so it has a job to itself.
+          - part: lms siggen session
+            filter: --exact acvp_samples::lms_siggen_session_788050
+          - part: sha3-224, sha2-224, kdf, the rest
             filter: >-
               --exact --skip acvp_samples::lms_keygen
+              --skip acvp_samples::lms_keygen_session_788050
               --skip acvp_samples::lms_siggen --skip
               acvp_samples::lms_siggen_session_788050 --skip
               acvp_samples::lms_sigver --skip
@@ -350,12 +331,9 @@ jobs:
               acvp_samples::sha2_512_224 --skip
               acvp_samples::sha2_512_256 --skip
               acvp_samples::slh_dsa_siggen
-          # The session's signing, one unit of some thirty minutes on
-          # one core, since its cases share the key the group makes.
           - part: lms, sha2-384, sha2-512
             filter: >-
               --exact acvp_samples::lms_keygen acvp_samples::lms_siggen
-              acvp_samples::lms_siggen_session_788050
               acvp_samples::lms_sigver
               acvp_samples::lms_sigver_session_788050
               acvp_samples::sha2_384 acvp_samples::sha2_512
@@ -372,15 +350,20 @@ jobs:
 
       - name: Install Rust, QEMU and the cross linker
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-              ca-certificates curl gcc libc6-dev qemu-user zstd \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user \
               gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal \
-                    --default-toolchain stable \
-                    --target riscv64gc-unknown-linux-gnu
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if command -v rustup > /dev/null; then
+              rustup update --no-self-update stable
+              rustup default stable
+          else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                  | sh -s -- -y --profile minimal \
+                        --default-toolchain stable
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+              export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add riscv64gc-unknown-linux-gnu
 
       - uses: actions/cache/restore@v6
         id: cache
@@ -425,6 +408,7 @@ jobs:
           # slow on the vector kernel there as on the scalar one. The
           # vector kernels still answer their own vectors.
           SCYTALE_DEFAULT_FEATURES: zbb zbc zbkb zbkc zkne zknd zknh
+          SCYTALE_SHARE: ${{ matrix.share }}
 
       - name: Measure the machine after
         shell: bash
@@ -437,7 +421,7 @@ jobs:
 
       - uses: actions/cache/save@v6
         # Saved once per key, by one job of those that share it.
-        if: ${{ matrix.part == 'lms keygen' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ matrix.part == 'lms siggen session' && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -582,46 +566,57 @@ jobs:
   # under QEMU's `max` processor, in the row marked `whole` here and
   # the acvp-samples-emulated job above.
   #
-  # The container is for its QEMU: the runner's own is too old to
-  # report the RISC-V cryptography extensions, and it lacks some of
-  # the x86-64 ones.
+  # x86-64 runs under SDE, whose models each check that no
+  # instruction outside the model executes and stop the program if
+  # one does, on Ubuntu 24.04: 26.04's C library is built for
+  # x86-64-v3 and will not start on the older models. The others run
+  # under QEMU's models on 26.04, whose QEMU reports the RISC-V
+  # extensions. AArch64 builds natively there; RISC-V is
+  # cross-compiled against glibc, but for rva22u64 against musl,
+  # linked statically: 26.04's RISC-V C library needs RVA23.
   emulated:
     name: test (${{ matrix.arch }}, ${{ matrix.cpu }})
-    runs-on: ubuntu-latest
-    container: debian:trixie
+    runs-on: >-
+      ${{ matrix.arch == 'x86-64' && 'ubuntu-24.04' || 'ubuntu-26.04-arm' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # No AES-NI: everything portable, the probes saying no to
           # all of it.
-          - arch: x86_64
+          - arch: x86-64
             cpu: Nehalem
+            sde: -nhm
           # AES-NI without AVX.
-          - arch: x86_64
+          - arch: x86-64
             cpu: Westmere
+            sde: -wsm
           # AVX without AVX2 or BMI2.
-          - arch: x86_64
-            cpu: SandyBridge
+          - arch: x86-64
+            cpu: Sandy Bridge
+            sde: -snb
           # AVX2 and BMI2 without ADX.
-          - arch: x86_64
+          - arch: x86-64
             cpu: Haswell
+            sde: -hsw
           # ADX without the SHA extensions or VAES: Broadwell through
           # Comet Lake, and the Xeons of those years.
-          - arch: x86_64
-            cpu: Skylake-Client
+          - arch: x86-64
+            cpu: Skylake
+            sde: -skl
           # An Atom: the SHA extensions without AVX.
-          - arch: x86_64
-            cpu: Denverton
-          # The SHA extensions and ADX without VAES: Zen 1 and 2.
-          # (QEMU's Milan model has no VAES either, so it would
-          # decide the same.)
-          - arch: x86_64
-            cpu: EPYC-Rome
-          # Everything QEMU emulates, which is VAES without
-          # VPCLMULQDQ: the wide AES modes without wide GCM.
-          - arch: x86_64
-            cpu: max
+          - arch: x86-64
+            cpu: Goldmont
+            sde: -glm
+          # The SHA extensions and ADX without VAES, as Zen 1 and 2.
+          - arch: x86-64
+            cpu: Cannon Lake
+            sde: -cnl
+          # Everything, VPCLMULQDQ and so the wide GCM included.
+          - arch: x86-64
+            cpu: future
+            sde: -future
+            expect_all: 1
           # ARMv8.0 with the cryptography extension.
           - arch: aarch64
             cpu: cortex-a53
@@ -635,6 +630,7 @@ jobs:
           # The RVA22 profile: of what the library looks for, Zbb.
           - arch: riscv64
             cpu: rva22u64
+            musl: 1
           # The RVA23 profile: the vector extension, and Zvbb with
           # the Zvkb it includes.
           - arch: riscv64
@@ -649,34 +645,67 @@ jobs:
             cpu: max
             expect_all: 1
             whole: 1
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      # RISC-V's musl target links dynamically unless told not to.
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS:
+        -C linker-flavor=ld.lld -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust, QEMU and the cross linker
+      - name: Choose the target and the emulator
         run: |
-          # Debian names the architecture one way in the compiler's
-          # package and another in the C library's.
-          case ${{ matrix.arch }} in
-              x86_64) target=x86_64-unknown-linux-gnu; cross= ;;
-              aarch64)
+          case ${{ matrix.arch }}-${{ matrix.musl }} in
+              x86-64-)
+                  target=x86_64-unknown-linux-gnu
+                  runner="$HOME/sde/sde64 ${{ matrix.sde }} --" ;;
+              aarch64-)
                   target=aarch64-unknown-linux-gnu
-                  cross="gcc-aarch64-linux-gnu libc6-dev-arm64-cross" ;;
-              riscv64)
+                  runner="qemu-aarch64 -cpu ${{ matrix.cpu }}" ;;
+              riscv64-)
                   target=riscv64gc-unknown-linux-gnu
-                  cross="gcc-riscv64-linux-gnu libc6-dev-riscv64-cross" ;;
+                  runner="qemu-riscv64 -cpu ${{ matrix.cpu }}"
+                  runner="$runner -L /usr/riscv64-linux-gnu" ;;
+              riscv64-1)
+                  target=riscv64gc-unknown-linux-musl
+                  runner="qemu-riscv64 -cpu ${{ matrix.cpu }}" ;;
           esac
-          apt-get update
-          apt-get install -y --no-install-recommends \
-              ca-certificates curl gcc libc6-dev qemu-user zstd $cross
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal \
-                    --default-toolchain stable --target "$target" \
-                    --component clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          name=$(echo "$target" | tr 'a-z-' 'A-Z_')
           echo "TARGET=$target" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${name}_RUNNER=$runner" >> "$GITHUB_ENV"
 
-      # The rows of an architecture build the same thing and differ
-      # only in the processor they run on, so they share one key.
+      - name: Install Rust
+        run: |
+          if command -v rustup > /dev/null; then
+              rustup update --no-self-update stable
+              rustup default stable
+          else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                  | sh -s -- -y --profile minimal \
+                        --default-toolchain stable
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+              export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup component add clippy
+          rustup target add "$TARGET"
+
+      - uses: ./.github/actions/sde
+        if: ${{ matrix.arch == 'x86-64' }}
+
+      - name: Install QEMU and the cross linker
+        if: ${{ matrix.arch != 'x86-64' }}
+        run: |
+          case $TARGET in
+              riscv64gc-unknown-linux-gnu)
+                  cross="gcc-riscv64-linux-gnu libc6-dev-riscv64-cross" ;;
+              *) cross= ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user $cross
+
+      # The rows of a target build the same thing and differ only in
+      # the processor they run on, so they share one key.
       - uses: actions/cache/restore@v6
         id: cache
         with:
@@ -686,24 +715,14 @@ jobs:
             ~/.cargo/git/db
             target
           key: >-
-            emulated-${{ matrix.arch }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+            emulated-${{ env.TARGET }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Test as ${{ matrix.cpu }}
-        # Cargo reads the linker and the runner from variables named
-        # for the target. The kernel tests, with their tables in the
-        # log, and the detection tests; or on the `whole` row the
-        # library's tests.
+        # The kernel tests, with their tables in the log, and the
+        # detection tests; or on the `whole` row the library's tests.
         shell: bash
         run: |
           set -o pipefail
-          arch=${{ matrix.arch }}
-          name=$(echo "$TARGET" | tr 'a-z-' 'A-Z_')
-          runner="qemu-$arch -cpu ${{ matrix.cpu }}"
-          if [ "$arch" != x86_64 ]; then
-              runner="$runner -L /usr/$arch-linux-gnu"
-              export "CARGO_TARGET_${name}_LINKER=$arch-linux-gnu-gcc"
-          fi
-          export "CARGO_TARGET_${name}_RUNNER=$runner"
           cargo test --release -p scytale --lib --target "$TARGET" \
               kernels:: -- --nocapture | tee kernels.log
           if [ -n "${{ matrix.whole }}" ]; then
@@ -730,7 +749,10 @@ jobs:
 
       - uses: actions/cache/save@v6
         # Saved once per key, by one job of those that share it.
-        if: ${{ (matrix.cpu == 'max' || matrix.cpu == 'neoverse-v1') && steps.cache.outputs.cache-hit != 'true' }}
+        if: >-
+          ${{ (matrix.cpu == 'max' || matrix.cpu == 'neoverse-v1'
+          || matrix.cpu == 'future' || matrix.musl)
+          && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
