@@ -27,8 +27,8 @@
 # --json PATH; see `cargo bench -p scytale -- --help`.
 #
 # Examples:
-#   sudo scripts/bench --save i7-1355u     # the pass that is published
-#   sudo scripts/bench aegis --seconds 3   # some rows, on a settled core
+#   sudo scripts/bench --save ultra7-265kf  # the pass that is published
+#   sudo scripts/bench aegis --seconds 3     # some rows, on a settled core
 #
 # What settling does, each step only where the kernel offers the file,
 # and each written to target/bench.state before it is made, which is

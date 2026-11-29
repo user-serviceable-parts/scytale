@@ -175,9 +175,9 @@ the settling, the run and the putting back. It is for Linux only and
 needs root, through `sudo` from your own account:
 
 ```sh
-sudo scripts/bench --save i7-1355u     # the pass that is published
-sudo scripts/bench aegis --seconds 3   # some rows, on a settled core
-sudo scripts/bench --restore           # put back a run that was cut off
+sudo scripts/bench --save ultra7-265kf  # the pass that is published
+sudo scripts/bench aegis --seconds 3     # some rows, on a settled core
+sudo scripts/bench --restore             # put back a run that was cut off
 ```
 
 | Option | What it does |

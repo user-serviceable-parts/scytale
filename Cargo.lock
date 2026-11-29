@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "rustls-scytale"
-version = "0.10.0-dev.3"
+version = "0.11.0-dev.3"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "scytale"
-version = "0.10.4"
+version = "0.11.0"
 dependencies = [
  "cpu-time",
  "getrandom",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "scytale-cli"
-version = "0.10.3"
+version = "0.11.0"
 dependencies = [
  "clap",
  "scytale",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "scytale-ring"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "scytale",
  "untrusted",

@@ -123,7 +123,7 @@ Then the two runs that only a release does, on the same commit. The
 benchmarks, a full pass on the reference machine, settled first:
 
 ```sh
-sudo scripts/bench --save i7-1355u
+sudo scripts/bench --save ultra7-265kf
 ```
 
 and a real session on NIST's demo server, every suite once, from a
@@ -192,4 +192,3 @@ once the library is visible; nothing needs unpublishing.
   `scytale/ACVP.md` and `scytale/benchmarks/`.
 - `docs.yml` publishes the library's documentation from `main`; check
   https://docs.rs/scytale built the new version.
-- `TODO` records what the release closed and what it opened.

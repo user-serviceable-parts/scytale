@@ -20,16 +20,16 @@ are tested.
 
 | | |
 | --- | --- |
-| Date | 2026-11-21 |
-| Server | `demo.acvts.nist.gov`, session 789470 |
+| Date | 2026-11-29 |
+| Server | `demo.acvts.nist.gov`, session 791228 |
 | Result | 88 vector sets, 88 passed |
-| Commit | `c863290` |
+| Commit | `94dd339` |
 
 ## Operating environment
 
 | | |
 | --- | --- |
-| Processor | 13th Gen Intel Core i7-1355U, x86-64 |
+| Processor | Intel Core Ultra 7 265KF, x86-64 |
 | Operating system | Debian GNU/Linux 13, Linux 6.12 |
 | Compiler | rustc 1.100.0, release build |
 | Dispatch | the implementations the library picks on this processor |
