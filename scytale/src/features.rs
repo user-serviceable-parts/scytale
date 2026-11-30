@@ -1307,7 +1307,9 @@ mod tests {
         use crate::aead::{Ccm, Gcm, GcmSiv, ccm, gcm, gcm_siv};
         use crate::cipher::aes::{self, Aes, Aes128};
         use crate::cipher::chacha20::ChaCha20;
-        use crate::cipher::mode::{Cbc, Ctr, Xts, cbc, ctr, xts};
+        use crate::cipher::mode::{
+            Cbc, Cfb128, Ctr, Xts, cbc, cfb128, ctr, xts,
+        };
         use crate::hash::{sha2, sha3};
 
         /// Removing what the chosen kernel needs selects the kernel
@@ -1364,6 +1366,9 @@ mod tests {
             let aes = Key::from([0u8; 16]);
             let tweak = Key::from([1u8; 16]);
             walk(cbc::KERNELS, &|ctx| Cbc::<Aes128>::new(ctx, &aes).kernel());
+            walk(cfb128::KERNELS, &|ctx| {
+                Cfb128::<Aes128>::new(ctx, &aes).kernel()
+            });
             walk(ctr::KERNELS, &|ctx| Ctr::<Aes128>::new(ctx, &aes).kernel());
             walk(xts::KERNELS, &|ctx| {
                 Xts::<Aes128>::try_new(ctx, &aes, &tweak)

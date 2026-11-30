@@ -38,12 +38,141 @@
 //! # }
 //! ```
 
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+// The loops written out for this processor. Only one architecture
+// has them so far.
+#[cfg(target_arch = "x86_64")]
+use self::x86_64 as native;
+
 use core::fmt;
 
 use super::{LANES, xor};
 use crate::KeyType;
 use crate::cipher::{BlockCipher, OneBlock};
+use crate::features::{self, Dispatcher, Features};
+use crate::kernel::{self, Kernel};
 use crate::{ByteArray, Context, Error};
+
+/// Every kernel, best first, with what each needs.
+///
+/// A caller never names one: the mode takes the first row its
+/// context meets. The tests and the vector suites do name
+/// them, so that every kernel is validated and not only the one this
+/// machine would pick.
+pub(crate) const KERNELS: &[(Kernel, Features)] = crate::kernel::CFB128;
+
+/// What the list publishes: the needs, without the names.
+const PROFILES: [Features; KERNELS.len()] = features::profiles_of(KERNELS);
+
+/// Whether the kernels written for the AES instructions can read
+/// `C`'s key schedule. Nothing can on an architecture without them,
+/// and the list then has the portable row alone anyway, so `C` goes
+/// unread there.
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(clippy::extra_unused_type_parameters)
+)]
+fn readable<C: BlockCipher>() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        native::keys::<C>().is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// The kernels `C` can run with; see [`kernel::rows_for`].
+pub(crate) fn kernels<C: BlockCipher>() -> &'static [(Kernel, Features)] {
+    kernel::rows_for(KERNELS, readable::<C>())
+}
+
+/// Their profiles, cut the same way.
+fn profiles<C: BlockCipher>() -> &'static [Features] {
+    kernel::rows_for(&PROFILES, readable::<C>())
+}
+
+/// What does the work, settled when the mode is built.
+enum Engine<C: BlockCipher> {
+    #[cfg(target_arch = "x86_64")]
+    Native(native::Engine<C>),
+    /// What the other arm is written for. On an architecture with no
+    /// such arm nothing here names `C`, and the parameter would
+    /// otherwise go unused.
+    Generic(core::marker::PhantomData<C>),
+}
+
+/// By hand rather than derived: an engine holds no cipher, only a
+/// pointer to the loop written for one, so it clones whatever `C` is.
+impl<C: BlockCipher> Clone for Engine<C> {
+    fn clone(&self) -> Self {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(engine) => Engine::Native(engine.clone()),
+            Engine::Generic(_) => Engine::Generic(core::marker::PhantomData),
+        }
+    }
+}
+
+impl<C: BlockCipher> Engine<C> {
+    /// The engine of the first kernel `ctx` allows for this cipher.
+    fn new(ctx: Context) -> Self {
+        // The list ends in the portable row, which needs nothing, so
+        // there is always one; the fallback is for the type checker.
+        features::select(ctx, kernels::<C>())
+            .and_then(Self::with)
+            .unwrap_or(Engine::Generic(core::marker::PhantomData))
+    }
+
+    /// The engine `kernel` names, or `None` where it is not written
+    /// for this cipher. That the processor has its instructions is
+    /// the caller's to have settled from the kernel's row, by the set
+    /// in force or by what was detected.
+    fn with(kernel: Kernel) -> Option<Self> {
+        match kernel {
+            Kernel::Portable => {
+                Some(Engine::Generic(core::marker::PhantomData))
+            }
+            #[cfg(target_arch = "x86_64")]
+            hardware => native::Engine::of(hardware).map(Engine::Native),
+            #[cfg(not(target_arch = "x86_64"))]
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// This engine where it can read `cipher`'s schedule, and the
+    /// portable one where it cannot. The cipher chose its own kernel;
+    /// one of the caller's own, or one chosen from another context,
+    /// can be on code whose schedule these loops cannot load, and the
+    /// engine must then not be the one that tries.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    fn over(self, cipher: &C) -> Self {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(_)
+                if !native::keys::<C>()
+                    .is_some_and(|keys| keys(cipher).is_some()) =>
+            {
+                Engine::Generic(core::marker::PhantomData)
+            }
+            engine => engine,
+        }
+    }
+
+    /// Which kernel this engine runs.
+    #[cfg(test)]
+    fn kernel(&self) -> Kernel {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(engine) => engine.kernel(),
+            Engine::Generic(_) => Kernel::Portable,
+        }
+    }
+}
 
 /// The key is the cipher's own, so generic code can draw one
 /// without naming the cipher.
@@ -55,10 +184,23 @@ impl<C: BlockCipher> KeyType for Cfb128<C> {
     }
 }
 
+impl<C: BlockCipher> features::sealed::Sealed for Cfb128<C> {}
+
+impl<C: BlockCipher> Dispatcher for Cfb128<C>
+where
+    C::Block: ByteArray,
+{
+    fn profiles() -> &'static [Features] {
+        Cfb128::<C>::profiles()
+    }
+}
+
 /// CFB with 128-bit segments over a block cipher.
 #[derive(Clone)]
 pub struct Cfb128<C: BlockCipher> {
     cipher: C,
+    /// What does the work, settled when the mode is built.
+    engine: Engine<C>,
 }
 
 impl<C: BlockCipher> Cfb128<C>
@@ -67,9 +209,22 @@ where
 {
     /// Takes the key the cipher runs under.
     pub fn new(ctx: Context, key: &C::Key) -> Self {
-        Cfb128 {
-            cipher: C::new(ctx, key),
-        }
+        let cipher = C::new(ctx, key);
+        let engine = Engine::new(ctx).over(&cipher);
+        Cfb128 { cipher, engine }
+    }
+
+    /// The feature profiles this mode tells apart, best first; see
+    /// [`Dispatcher`]. For a cipher whose key schedule the AES
+    /// instructions cannot read, the portable one alone.
+    pub fn profiles() -> &'static [Features] {
+        profiles::<C>()
+    }
+
+    /// Which kernel this mode was built with.
+    #[cfg(test)]
+    pub(crate) fn kernel(&self) -> Kernel {
+        self.engine.kernel()
     }
 
     /// Encrypts `data` in place under `iv`.
@@ -90,6 +245,7 @@ where
     pub fn encryptor(&self, iv: &C::Block) -> Encryptor<'_, C> {
         Encryptor {
             cipher: &self.cipher,
+            engine: &self.engine,
             register: *iv,
         }
     }
@@ -98,6 +254,7 @@ where
     pub fn decryptor(&self, iv: &C::Block) -> Decryptor<'_, C> {
         Decryptor {
             cipher: &self.cipher,
+            engine: &self.engine,
             register: *iv,
         }
     }
@@ -109,6 +266,9 @@ where
 /// finish: drop the state when the message ends.
 pub struct Encryptor<'a, C: BlockCipher> {
     cipher: &'a C,
+    /// Read only where there is a loop written out to reach.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    engine: &'a Engine<C>,
     register: C::Block,
 }
 
@@ -124,6 +284,21 @@ where
         let (blocks, rest) = <C::Block as ByteArray>::split_mut(data);
         if !rest.is_empty() {
             return Err(Error::NotBlockAligned(data.len()));
+        }
+        // The loop gets a copy of the register, not a pointer into
+        // `self`: that pointer would pin the whole state to memory,
+        // on the portable path too, and cost it its aligned register.
+        #[cfg(target_arch = "x86_64")]
+        if let (Engine::Native(engine), Ok(mut register)) =
+            (self.engine, <[u8; 16]>::try_from(self.register.as_ref()))
+        {
+            engine.encrypt(
+                self.cipher,
+                &mut register,
+                <C::Block as ByteArray>::flatten_mut(blocks),
+            );
+            self.register.as_mut().copy_from_slice(&register);
+            return Ok(());
         }
         for block in blocks {
             let mut keystream = self.register;
@@ -141,6 +316,9 @@ where
 /// finish.
 pub struct Decryptor<'a, C: BlockCipher> {
     cipher: &'a C,
+    /// Read only where there is a loop written out to reach.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    engine: &'a Engine<C>,
     register: C::Block,
 }
 
@@ -158,6 +336,21 @@ where
         let (blocks, rest) = <C::Block as ByteArray>::split_mut(data);
         if !rest.is_empty() {
             return Err(Error::NotBlockAligned(data.len()));
+        }
+        // The loop gets a copy of the register, not a pointer into
+        // `self`: that pointer would pin the whole state to memory,
+        // on the portable path too, and cost it its aligned register.
+        #[cfg(target_arch = "x86_64")]
+        if let (Engine::Native(engine), Ok(mut register)) =
+            (self.engine, <[u8; 16]>::try_from(self.register.as_ref()))
+        {
+            engine.decrypt(
+                self.cipher,
+                &mut register,
+                <C::Block as ByteArray>::flatten_mut(blocks),
+            );
+            self.register.as_mut().copy_from_slice(&register);
+            return Ok(());
         }
         let mut seen = [C::zero_block(); LANES];
         let mut keystream = [C::zero_block(); LANES];
@@ -200,7 +393,7 @@ impl<C: BlockCipher> fmt::Debug for Decryptor<'_, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Key;
     use crate::cipher::aes::Aes;
@@ -245,6 +438,61 @@ mod tests {
         assert_eq!(data, cipher, "encrypt");
         cfb.decrypt(&iv, &mut data).unwrap();
         assert_eq!(data, plain, "decrypt");
+    }
+
+    /// Every kernel this processor has must agree, at every key
+    /// size, at every length around the group boundaries of both
+    /// widths, and with the pieces landing anywhere.
+    pub(crate) fn kernel(under: &features::Under) {
+        agrees::<16>(under);
+        agrees::<24>(under);
+        agrees::<32>(under);
+    }
+
+    /// The kernel `under` names against the portable one, at one key
+    /// size.
+    fn agrees<const K: usize>(under: &features::Under) {
+        const MAX: usize = 5 * 16 * 16;
+        let key = Key::from([0x31u8; K]);
+        let iv = [0x9au8; 16];
+        let mut message = [0u8; MAX];
+        for (i, b) in message.iter_mut().enumerate() {
+            *b = (i * 7 + 2) as u8;
+        }
+        let cfb = Cfb128::<Aes<K>>::new(under.ctx(), &key);
+        let reference = Cfb128::<Aes<K>>::new(Context::portable(), &key);
+
+        for len in (0..MAX).step_by(16) {
+            let mut want = [0u8; MAX];
+            want[..len].copy_from_slice(&message[..len]);
+            reference.encrypt(&iv, &mut want[..len]).unwrap();
+
+            // Whole, then in pieces, which starts a run part way
+            // along.
+            for piece in [MAX, 16, 128, 256, 272] {
+                let mut got = [0u8; MAX];
+                got[..len].copy_from_slice(&message[..len]);
+                let mut e = cfb.encryptor(&iv);
+                for part in got[..len].chunks_mut(piece) {
+                    e.update(part).unwrap();
+                }
+                assert_eq!(got[..len], want[..len], "{K} {len} {piece}");
+                let mut d = cfb.decryptor(&iv);
+                for part in got[..len].chunks_mut(piece) {
+                    d.update(part).unwrap();
+                }
+                assert_eq!(got[..len], message[..len], "{K} {len} {piece}");
+            }
+        }
+    }
+
+    /// A context that grants nothing gets the construction over the
+    /// cipher's own calls.
+    #[test]
+    fn the_portable_context_takes_the_portable_kernel() {
+        let key = Key::from([0u8; 16]);
+        let cfb = Cfb128::<Aes<16>>::new(Context::portable(), &key);
+        assert_eq!(cfb.kernel(), Kernel::Portable);
     }
 
     #[test]
