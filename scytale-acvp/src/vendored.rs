@@ -34,7 +34,7 @@ use std::time::Instant;
 
 use scytale::aead::{Ccm, Gcm, GcmSiv, Xpn};
 use scytale::cipher::aes::Aes128;
-use scytale::cipher::mode::{Cbc, Ctr, Xts};
+use scytale::cipher::mode::{Cbc, Cfb128, Ctr, Xts};
 use scytale::features::{self, Dispatcher, Feature, Features};
 use scytale::hash::sha1::Sha1;
 use scytale::hash::sha2::{Sha256, Sha512};
@@ -64,6 +64,9 @@ pub fn kernels_tested(suite: &Suite) -> Result<Vec<Built>, Error> {
         // the same rows, and no other suite runs them.
         "ACVP-AES-CBC" | "CMAC-AES" => {
             vec![("Cbc", <Cbc<Aes128> as Dispatcher>::profiles)]
+        }
+        "ACVP-AES-CFB128" => {
+            vec![("Cfb128", <Cfb128<Aes128> as Dispatcher>::profiles)]
         }
         "ACVP-AES-CTR" => {
             vec![("Ctr", <Ctr<Aes128> as Dispatcher>::profiles)]

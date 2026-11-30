@@ -64,6 +64,17 @@ crate::features::kernels! {
         Portable => (),
     ];
 
+    /// CFB128's kernels, best first. The loops are VEX-encoded, as
+    /// CBC's are, and only x86-64 has them so far.
+    pub(crate) const CFB128 for cfb128
+        tested by crate::cipher::mode::cfb128::tests::kernel = [
+        #[cfg(target_arch = "x86_64")]
+        Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
+        #[cfg(target_arch = "x86_64")]
+        Aesni => (x86_64: Aes, Ssse3, Avx),
+        Portable => (),
+    ];
+
     /// CTR's kernels, best first: CBC's, and on RISC-V the vector
     /// loop, which reverses the counters with `vrev8` from Zvkb.
     pub(crate) const CTR for ctr
@@ -132,7 +143,7 @@ mod tests {
     use crate::Key;
     use crate::aead::{Ccm, Gcm, GcmSiv, ccm, gcm, gcm_siv, ghash};
     use crate::cipher::aes::Aes128;
-    use crate::cipher::mode::{Cbc, Ctr, Xts, cbc, ctr, xts};
+    use crate::cipher::mode::{Cbc, Cfb128, Ctr, Xts, cbc, cfb128, ctr, xts};
     use crate::features::{self, Features};
 
     /// Every mode dispatches as the primitives do: the list ends in
@@ -150,6 +161,12 @@ mod tests {
                 cbc::KERNELS,
                 Cbc::<Aes128>::profiles(),
                 cbc.kernel(),
+            );
+            let cfb = Cfb128::<Aes128>::new(Context::default(), &key);
+            features::dispatches(
+                cfb128::KERNELS,
+                Cfb128::<Aes128>::profiles(),
+                cfb.kernel(),
             );
             let ctr = Ctr::<Aes128>::new(Context::default(), &key);
             features::dispatches(
@@ -195,6 +212,7 @@ mod tests {
     fn every_list_names_each_kernel_once() {
         for list in [
             cbc::KERNELS,
+            cfb128::KERNELS,
             ctr::KERNELS,
             xts::KERNELS,
             gcm::KERNELS,
