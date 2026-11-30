@@ -180,8 +180,10 @@ unsafe fn run(
 // The bodies below are hand-written so the instruction order can be
 // tuned. Blocks live in xmm0..xmm7; round keys stream through xmm8
 // from memory (always via `movdqu`: the key array is not 16-byte
-// aligned, which legacy SSE memory operands require). The middle
-// rounds loop over the key pointer, so one body serves all key sizes.
+// aligned, which legacy SSE memory operands require). The tail
+// bodies have their rounds in line, for the reason given at
+// `straight_rounds!`; the groups of eight loop over the key pointer.
+// Either way one body serves all key sizes.
 
 /// Defines a body that runs the listed registers, loaded from the
 /// listed byte offsets, through the cipher once.
@@ -197,22 +199,13 @@ macro_rules! body {
                     "movdqu xmm8, [{rk}]",
                     $(concat!("movdqu ", $r, ", [{data} + ", $off, "]"),)+
                     $(concat!("pxor ", $r, ", xmm8"),)+
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    "movdqu xmm8, [{k}]",
-                    $(concat!($mid, " ", $r, ", xmm8"),)+
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    "movdqu xmm8, [{k}]",
-                    $(concat!($last, " ", $r, ", xmm8"),)+
+                    super::straight_rounds!(
+                        legacy, "movdqu", "xmm8", $mid, $last, [$($r),+]),
                     $(concat!("movdqu [{data} + ", $off, "], ", $r),)+
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
                     out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
                     out("xmm8") _,

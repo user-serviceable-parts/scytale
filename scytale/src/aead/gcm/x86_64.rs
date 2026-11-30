@@ -454,22 +454,17 @@ unsafe fn start_blocks(
             // its memory operand aligned, and they need not be.
             "movdqu xmm1, [{rk}]",
             "pxor xmm0, xmm1",
-            "2:",
-            "add {rk}, 16",
-            "movdqu xmm1, [{rk}]",
-            "aesenc xmm0, xmm1",
-            "dec {n}",
-            "jnz 2b",
-            "movdqu xmm1, [{rk} + 16]",
-            "aesenclast xmm0, xmm1",
+            crate::cipher::aes::x86_64::straight_rounds!(
+                legacy, "movdqu", "xmm1", "aesenc", "aesenclast", ["xmm0"]),
             "movdqu [{mask}], xmm0",
             low = in(reg) low,
             one = in(reg) one,
             two = in(reg) two,
             counter = in(reg) counter.as_mut_ptr(),
             mask = in(reg) mask.as_mut_ptr(),
-            rk = inout(reg) schedule.keys() => _,
-            n = inout(reg) schedule.rounds() - 1 => _,
+            rk = in(reg) schedule.keys(),
+            nr = in(reg) schedule.rounds(),
+            last = in(reg) schedule.keys().add(4 * schedule.rounds()),
             out("xmm0") _, out("xmm1") _,
             options(nostack),
         );
@@ -1839,25 +1834,17 @@ macro_rules! tail {
                         $off, "]"),)+
                     "vmovdqu xmm8, [{rk}]",
                     $(concat!("vpxor ", $r, ", ", $r, ", xmm8"),)+
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    "vmovdqu xmm8, [{k}]",
-                    $(concat!("vaesenc ", $r, ", ", $r, ", xmm8"),)+
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    "vmovdqu xmm8, [{k}]",
-                    $(concat!("vaesenclast ", $r, ", ", $r, ", xmm8"),)+
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        vex, "vmovdqu", "xmm8", "vaesenc", "vaesenclast",
+                        [$($r),+]),
                     $(concat!(
                         "vpxor ", $r, ", ", $r, ", [{data} + ", $off, "]\n",
                         "vmovdqu [{data} + ", $off, "], ", $r),)+
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     counter = in(reg) counter,
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     offs = sym $offs,
                     out("xmm0") _, out("xmm1") _, out("xmm2") _,
                     out("xmm3") _, out("xmm4") _, out("xmm5") _,

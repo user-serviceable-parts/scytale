@@ -243,26 +243,18 @@ macro_rules! body {
                     $(concat!(
                         "vpxor ", $r, ", ", $r, ", [{tw} + ", $off, "]"),)+
                     $(concat!("vpxor ", $r, ", ", $r, ", ", $p, "8"),)+
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    concat!($bc, " ", $p, "8, [{k}]"),
-                    $(concat!($mid, " ", $r, ", ", $r, ", ", $p, "8"),)+
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    concat!($bc, " ", $p, "8, [{k}]"),
-                    $(concat!($last, " ", $r, ", ", $r, ", ", $p, "8"),)+
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        vex, $bc, concat!($p, "8"), $mid, $last,
+                        [$($r),+]),
                     $(concat!(
                         "vpxor ", $r, ", ", $r, ", [{tw} + ", $off, "]"),)+
                     $(concat!("vmovdqu [{data} + ", $off, "], ", $r),)+
                     $zero,
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     tw = in(reg) tw,
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     out("ymm0") _, out("ymm1") _, out("ymm2") _,
                     out("ymm3") _, out("ymm4") _, out("ymm5") _,
                     out("ymm6") _, out("ymm7") _, out("ymm8") _,

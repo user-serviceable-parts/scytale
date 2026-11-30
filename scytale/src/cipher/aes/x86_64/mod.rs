@@ -16,6 +16,180 @@ use core::any::Any;
 use super::{Aes, Aes128, Aes192, Aes256, KeySize, MAX_WORDS};
 use crate::cipher::{BlockCipher, is};
 
+/// One round of the listed registers under the round key at `$at`,
+/// which goes through `$key` on the way: a legacy encoding wants its
+/// memory operand aligned, and the schedule need not be.
+macro_rules! keyed_round {
+    (legacy, $load:expr, $key:expr, $op:expr, $at:expr,
+     [$($r:expr),+]) => {
+        concat!(
+            $load, " ", $key, ", [", $at, "]\n",
+            $($op, " ", $r, ", ", $key, "\n"),+
+        )
+    };
+    (vex, $load:expr, $key:expr, $op:expr, $at:expr,
+     [$($r:expr),+]) => {
+        concat!(
+            $load, " ", $key, ", [", $at, "]\n",
+            $($op, " ", $r, ", ", $r, ", ", $key, "\n"),+
+        )
+    };
+}
+pub(crate) use keyed_round;
+
+/// Every round but the first key's XOR and the last, written out one
+/// after another and not as a loop over the round keys.
+///
+/// A loop takes a jump a round, and a processor follows about one
+/// jump a cycle. That, not the AES units, is what bounds a call for a
+/// block or two that does not wait on the one before: on an Arrow
+/// Lake P-core a looped one-block body takes 2.5 ns under a 128-bit
+/// key and the same rounds in line 1.15, and the loop's cost moves by
+/// a tenth or more with where the linker happens to put it. From
+/// three registers up the AES units are the bound and the two forms
+/// cost the same; the bodies for a tail are all written this way so
+/// that there is one form, and none whose speed depends on its
+/// address. A loop over whole groups keeps its round loop, and so
+/// does a chained mode, which waits on each block's result.
+///
+/// Wants `{rk}` at the first round key and `{nr}` holding the round
+/// count, and uses local label 3. The last round key is at
+/// `{rk} + 16 * rounds`, which the caller has to hand.
+macro_rules! straight_middle {
+    ($enc:tt, $load:expr, $key:expr, $mid:expr, $regs:tt) => {
+        concat!(
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 16",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 32",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 48",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 64",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 80",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 96",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 112",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 128",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 144",
+                $regs
+            ),
+            // Ten rounds, twelve or fourteen: the AES instructions
+            // leave the flags alone, so one comparison serves both
+            // branches.
+            "cmp {nr:e}, 12\n",
+            "jb 3f\n",
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 160",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 176",
+                $regs
+            ),
+            "je 3f\n",
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 192",
+                $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc,
+                $load,
+                $key,
+                $mid,
+                "{rk} + 208",
+                $regs
+            ),
+            "3:\n",
+        )
+    };
+}
+pub(crate) use straight_middle;
+
+/// [`straight_middle!`] and the last round after it, under the key
+/// at `{last}`.
+macro_rules! straight_rounds {
+    ($enc:tt, $load:expr, $key:expr, $mid:expr, $last:expr, $regs:tt) => {
+        concat!(
+            $crate::cipher::aes::x86_64::straight_middle!(
+                $enc, $load, $key, $mid, $regs
+            ),
+            $crate::cipher::aes::x86_64::keyed_round!(
+                $enc, $load, $key, $last, "{last}", $regs
+            ),
+        )
+    };
+}
+pub(crate) use straight_rounds;
+
 /// A cipher whose expanded key the AES instructions can read.
 ///
 /// Implemented by the implementations that run on them and by the
