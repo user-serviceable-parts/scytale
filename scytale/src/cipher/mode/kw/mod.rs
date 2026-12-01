@@ -62,12 +62,20 @@
 //! # }
 //! ```
 
-use crate::Context;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+// The loop written out for this processor. Only one architecture
+// has one so far.
+#[cfg(target_arch = "x86_64")]
+use self::x86_64 as native;
+
 use core::fmt;
 
-use crate::Error;
-use crate::KeyType;
 use crate::cipher::{BlockCipher, OneBlock};
+use crate::features::{self, Dispatcher, Features};
+use crate::kernel::{self, Kernel};
+use crate::{Context, Error, KeyType};
 
 /// The cipher block this is defined for.
 const BLOCK: usize = 16;
@@ -77,6 +85,125 @@ pub(super) const SEMIBLOCK: usize = 8;
 
 /// The check value for the unpadded form, from SP 800-38F.
 const ICV1: [u8; SEMIBLOCK] = [0xa6; SEMIBLOCK];
+
+/// Every kernel, best first, with what each needs.
+///
+/// A caller never names one: the mode takes the first row its
+/// context meets. The tests and the vector suites do name
+/// them, so that every kernel is validated and not only the one this
+/// machine would pick.
+pub(crate) const KERNELS: &[(Kernel, Features)] = crate::kernel::KW;
+
+/// What the list publishes: the needs, without the names.
+const PROFILES: [Features; KERNELS.len()] = features::profiles_of(KERNELS);
+
+/// Whether the kernel written for the AES instructions can read
+/// `C`'s key schedule. Nothing can on an architecture without one,
+/// and the list then has the portable row alone anyway, so `C` goes
+/// unread there.
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(clippy::extra_unused_type_parameters)
+)]
+fn readable<C: BlockCipher>() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        native::keys_either_way::<C>().is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// The kernels `C` can run with; see [`kernel::rows_for`].
+pub(crate) fn kernels<C: BlockCipher>() -> &'static [(Kernel, Features)] {
+    kernel::rows_for(KERNELS, readable::<C>())
+}
+
+/// Their profiles, cut the same way.
+pub(super) fn profiles<C: BlockCipher>() -> &'static [Features] {
+    kernel::rows_for(&PROFILES, readable::<C>())
+}
+
+/// What does the work, settled when the mode is built.
+pub(super) enum Engine<C: BlockCipher> {
+    #[cfg(target_arch = "x86_64")]
+    Native(native::Engine<C>),
+    /// What the other arm is written for. On an architecture with no
+    /// such arm nothing here names `C`, and the parameter would
+    /// otherwise go unused.
+    Generic(core::marker::PhantomData<C>),
+}
+
+/// By hand rather than derived: an engine holds no cipher, only a
+/// pointer to the loop written for one, so it clones whatever `C` is.
+impl<C: BlockCipher> Clone for Engine<C> {
+    fn clone(&self) -> Self {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(engine) => Engine::Native(engine.clone()),
+            Engine::Generic(_) => Engine::Generic(core::marker::PhantomData),
+        }
+    }
+}
+
+impl<C: BlockCipher> Engine<C> {
+    /// The engine of the first kernel `ctx` allows for this cipher.
+    pub(super) fn new(ctx: Context) -> Self {
+        // The list ends in the portable row, which needs nothing, so
+        // there is always one; the fallback is for the type checker.
+        features::select(ctx, kernels::<C>())
+            .and_then(Self::with)
+            .unwrap_or(Engine::Generic(core::marker::PhantomData))
+    }
+
+    /// The engine `kernel` names, or `None` where it is not written
+    /// for this cipher. That the processor has its instructions is
+    /// the caller's to have settled from the kernel's row, by the set
+    /// in force or by what was detected.
+    fn with(kernel: Kernel) -> Option<Self> {
+        match kernel {
+            Kernel::Portable => {
+                Some(Engine::Generic(core::marker::PhantomData))
+            }
+            #[cfg(target_arch = "x86_64")]
+            hardware => native::Engine::of(hardware).map(Engine::Native),
+            #[cfg(not(target_arch = "x86_64"))]
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// This engine where it can read `cipher`'s schedule, and the
+    /// portable one where it cannot. The cipher chose its own kernel;
+    /// one of the caller's own, or one chosen from another context,
+    /// can be on code whose schedule the loop cannot load, and the
+    /// engine must then not be the one that tries.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    pub(super) fn over(self, cipher: &C) -> Self {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(_)
+                if !native::keys_either_way::<C>()
+                    .is_some_and(|keys| keys(cipher, false).is_some()) =>
+            {
+                Engine::Generic(core::marker::PhantomData)
+            }
+            engine => engine,
+        }
+    }
+
+    /// Which kernel this engine runs.
+    #[cfg(test)]
+    pub(super) fn kernel(&self) -> Kernel {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Engine::Native(engine) => engine.kernel(),
+            Engine::Generic(_) => Kernel::Portable,
+        }
+    }
+}
 
 /// The key is the cipher's own, so generic code can draw one
 /// without naming the cipher.
@@ -88,10 +215,20 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> KeyType for Kw<C> {
     }
 }
 
+impl<C: BlockCipher<Block = [u8; BLOCK]>> features::sealed::Sealed for Kw<C> {}
+
+impl<C: BlockCipher<Block = [u8; BLOCK]>> Dispatcher for Kw<C> {
+    fn profiles() -> &'static [Features] {
+        Kw::<C>::profiles()
+    }
+}
+
 /// Key wrapping over a block cipher.
 #[derive(Clone)]
 pub struct Kw<C: BlockCipher<Block = [u8; BLOCK]>> {
     cipher: C,
+    /// What does the work, settled when the mode is built.
+    engine: Engine<C>,
     /// Whether wrapping uses the cipher's forward direction.
     forward: bool,
 }
@@ -109,17 +246,36 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kw<C> {
     /// Wraps with the cipher's forward direction, as RFC 3394
     /// describes.
     pub fn new(ctx: Context, key: &C::Key) -> Self {
-        Kw::with_direction(C::new(ctx, key), true)
+        Kw::with_direction(ctx, key, true)
     }
 
     /// Wraps with the cipher's inverse direction, the other choice
     /// the standard allows.
     pub fn new_inverse(ctx: Context, key: &C::Key) -> Self {
-        Kw::with_direction(C::new(ctx, key), false)
+        Kw::with_direction(ctx, key, false)
     }
 
-    pub(super) fn with_direction(cipher: C, forward: bool) -> Self {
-        Kw { cipher, forward }
+    fn with_direction(ctx: Context, key: &C::Key, forward: bool) -> Self {
+        let cipher = C::new(ctx, key);
+        let engine = Engine::new(ctx).over(&cipher);
+        Kw {
+            cipher,
+            engine,
+            forward,
+        }
+    }
+
+    /// The feature profiles this mode tells apart, best first; see
+    /// [`Dispatcher`]. For a cipher whose key schedule the AES
+    /// instructions cannot read, the portable one alone.
+    pub fn profiles() -> &'static [Features] {
+        profiles::<C>()
+    }
+
+    /// Which kernel this mode was built with.
+    #[cfg(test)]
+    pub(crate) fn kernel(&self) -> Kernel {
+        self.engine.kernel()
     }
 
     /// Wraps `plain` into `out`, and says how much of `out` was used.
@@ -138,7 +294,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kw<C> {
         out[SEMIBLOCK..].copy_from_slice(plain);
         let (check, body) = out.split_at_mut(SEMIBLOCK);
         let mut a = ICV1;
-        wrap_body(&self.cipher, self.forward, &mut a, body)?;
+        wrap_body(&self.cipher, &self.engine, self.forward, &mut a, body)?;
         check.copy_from_slice(&a);
         Ok(total)
     }
@@ -169,7 +325,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kw<C> {
         out.copy_from_slice(&wrapped[SEMIBLOCK..]);
         let mut a = [0u8; SEMIBLOCK];
         a.copy_from_slice(&wrapped[..SEMIBLOCK]);
-        unwrap_body(&self.cipher, self.forward, &mut a, out)?;
+        unwrap_body(&self.cipher, &self.engine, self.forward, &mut a, out)?;
         if !crate::constant_time::equal(&a, &ICV1) {
             out.fill(0);
             return Err(Error::AuthenticationFailed);
@@ -187,10 +343,17 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kw<C> {
 /// which is what stops the semiblocks being reordered.
 pub(super) fn wrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
     cipher: &C,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    engine: &Engine<C>,
     forward: bool,
     a: &mut [u8; SEMIBLOCK],
     body: &mut [u8],
 ) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if let Engine::Native(engine) = engine {
+        engine.wrap(cipher, forward, a, body);
+        return Ok(());
+    }
     let n = body.len() / SEMIBLOCK;
     let mut block = [0u8; BLOCK];
     for round in 0..6u64 {
@@ -212,10 +375,17 @@ pub(super) fn wrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
 /// The inverse of [`wrap_body`]: the same passes, backwards.
 pub(super) fn unwrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
     cipher: &C,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    engine: &Engine<C>,
     forward: bool,
     a: &mut [u8; SEMIBLOCK],
     body: &mut [u8],
 ) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if let Engine::Native(engine) = engine {
+        engine.unwrap(cipher, forward, a, body);
+        return Ok(());
+    }
     let n = body.len() / SEMIBLOCK;
     let mut block = [0u8; BLOCK];
     for round in (0..6u64).rev() {
@@ -251,7 +421,7 @@ pub(super) fn apply<C: BlockCipher<Block = [u8; BLOCK]>>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Key;
     use crate::cipher::aes::{Aes, Aes128};
@@ -264,6 +434,58 @@ mod tests {
                     .unwrap();
         }
         out
+    }
+
+    /// Every kernel this processor has must agree with the portable
+    /// one, here and in [`Kwp`](crate::cipher::mode::Kwp), which
+    /// shares the wrapping function and has the lengths this form
+    /// refuses.
+    pub(crate) fn kernel(under: &features::Under) {
+        agrees::<16>(under);
+        agrees::<24>(under);
+        agrees::<32>(under);
+        crate::cipher::mode::kwp::tests::kernel(under);
+    }
+
+    /// The kernel `under` names against the portable one, at one key
+    /// size: every length, both directions of the cipher, and
+    /// unwrapping what the other wrapped.
+    fn agrees<const K: usize>(under: &features::Under) {
+        const MAX: usize = 9 * SEMIBLOCK;
+        let key = Key::from([0x31u8; K]);
+        let plain: [u8; MAX] = core::array::from_fn(|i| (i * 7 + 2) as u8);
+        for forward in [true, false] {
+            let make = |ctx| {
+                if forward {
+                    Kw::<Aes<K>>::new(ctx, &key)
+                } else {
+                    Kw::<Aes<K>>::new_inverse(ctx, &key)
+                }
+            };
+            let kw = make(under.ctx());
+            let reference = make(Context::portable());
+            for len in (2 * SEMIBLOCK..=MAX).step_by(SEMIBLOCK) {
+                let n = len + SEMIBLOCK;
+                let mut want = [0u8; MAX + SEMIBLOCK];
+                let mut got = [0u8; MAX + SEMIBLOCK];
+                reference.wrap(&plain[..len], &mut want).unwrap();
+                kw.wrap(&plain[..len], &mut got).unwrap();
+                assert_eq!(got[..n], want[..n], "{K} {forward} {len}");
+
+                let mut back = [0u8; MAX];
+                kw.unwrap(&want[..n], &mut back).unwrap();
+                assert_eq!(back[..len], plain[..len], "{K} {forward} {len}");
+            }
+        }
+    }
+
+    /// A context that grants nothing gets the construction over the
+    /// cipher's own calls.
+    #[test]
+    fn the_portable_context_takes_the_portable_kernel() {
+        let key = Key::from([0u8; 16]);
+        let kw = Kw::<Aes128>::new(Context::portable(), &key);
+        assert_eq!(kw.kernel(), Kernel::Portable);
     }
 
     /// RFC 3394 sections 4.1 to 4.6, the vectors everyone checks

@@ -1308,7 +1308,7 @@ mod tests {
         use crate::cipher::aes::{self, Aes, Aes128};
         use crate::cipher::chacha20::ChaCha20;
         use crate::cipher::mode::{
-            Cbc, Cfb128, Ctr, Ofb, Xts, cbc, cfb128, ctr, ofb, xts,
+            Cbc, Cfb128, Ctr, Kw, Kwp, Ofb, Xts, cbc, cfb128, ctr, kw, ofb, xts,
         };
         use crate::hash::{sha2, sha3};
 
@@ -1370,6 +1370,8 @@ mod tests {
                 Cfb128::<Aes128>::new(ctx, &aes).kernel()
             });
             walk(ofb::KERNELS, &|ctx| Ofb::<Aes128>::new(ctx, &aes).kernel());
+            walk(kw::KERNELS, &|ctx| Kw::<Aes128>::new(ctx, &aes).kernel());
+            walk(kw::KERNELS, &|ctx| Kwp::<Aes128>::new(ctx, &aes).kernel());
             walk(ctr::KERNELS, &|ctx| Ctr::<Aes128>::new(ctx, &aes).kernel());
             walk(xts::KERNELS, &|ctx| {
                 Xts::<Aes128>::try_new(ctx, &aes, &tweak)

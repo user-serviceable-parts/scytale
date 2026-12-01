@@ -40,14 +40,13 @@
 //! # }
 //! ```
 
-use crate::Context;
 use core::fmt;
 
-use super::kw::{SEMIBLOCK, apply, unwrap_body, wrap_body};
-use crate::Error;
-use crate::KeyType;
+use super::kw::{self, Engine, SEMIBLOCK, apply, unwrap_body, wrap_body};
 use crate::cipher::BlockCipher;
 use crate::constant_time;
+use crate::features::{self, Dispatcher, Features};
+use crate::{Context, Error, KeyType};
 
 /// The cipher block this is defined for.
 const BLOCK: usize = 16;
@@ -70,8 +69,20 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> KeyType for Kwp<C> {
 #[derive(Clone)]
 pub struct Kwp<C: BlockCipher<Block = [u8; BLOCK]>> {
     cipher: C,
+    /// What does the work, settled when the mode is built: the
+    /// wrapping function is [`Kw`](super::Kw)'s, and so are its
+    /// kernels.
+    engine: Engine<C>,
     /// Whether wrapping uses the cipher's forward direction.
     forward: bool,
+}
+
+impl<C: BlockCipher<Block = [u8; BLOCK]>> features::sealed::Sealed for Kwp<C> {}
+
+impl<C: BlockCipher<Block = [u8; BLOCK]>> Dispatcher for Kwp<C> {
+    fn profiles() -> &'static [Features] {
+        Kwp::<C>::profiles()
+    }
 }
 
 impl<C: BlockCipher<Block = [u8; BLOCK]>> fmt::Debug for Kwp<C> {
@@ -87,17 +98,35 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kwp<C> {
     /// Wraps with the cipher's forward direction, as RFC 5649
     /// describes.
     pub fn new(ctx: Context, key: &C::Key) -> Self {
-        Kwp::with_direction(C::new(ctx, key), true)
+        Kwp::with_direction(ctx, key, true)
     }
 
     /// Wraps with the cipher's inverse direction, the other choice
     /// the standard allows.
     pub fn new_inverse(ctx: Context, key: &C::Key) -> Self {
-        Kwp::with_direction(C::new(ctx, key), false)
+        Kwp::with_direction(ctx, key, false)
     }
 
-    fn with_direction(cipher: C, forward: bool) -> Self {
-        Kwp { cipher, forward }
+    fn with_direction(ctx: Context, key: &C::Key, forward: bool) -> Self {
+        let cipher = C::new(ctx, key);
+        let engine = Engine::new(ctx).over(&cipher);
+        Kwp {
+            cipher,
+            engine,
+            forward,
+        }
+    }
+
+    /// The feature profiles this mode tells apart, best first; see
+    /// [`Dispatcher`]. They are [`Kw`](super::Kw)'s.
+    pub fn profiles() -> &'static [Features] {
+        kw::profiles::<C>()
+    }
+
+    /// Which kernel this mode was built with.
+    #[cfg(test)]
+    pub(crate) fn kernel(&self) -> crate::kernel::Kernel {
+        self.engine.kernel()
     }
 
     /// Wraps `plain` into `out`, and says how much of `out` was used.
@@ -135,7 +164,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kwp<C> {
         }
 
         let (check, body) = out.split_at_mut(SEMIBLOCK);
-        wrap_body(&self.cipher, self.forward, &mut a, body)?;
+        wrap_body(&self.cipher, &self.engine, self.forward, &mut a, body)?;
         check.copy_from_slice(&a);
         Ok(total)
     }
@@ -175,7 +204,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kwp<C> {
         } else {
             a.copy_from_slice(&wrapped[..SEMIBLOCK]);
             out.copy_from_slice(&wrapped[SEMIBLOCK..]);
-            unwrap_body(&self.cipher, self.forward, &mut a, out)?;
+            unwrap_body(&self.cipher, &self.engine, self.forward, &mut a, out)?;
         }
 
         // Every check is folded into one answer before anything is
@@ -207,7 +236,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kwp<C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Key;
     use crate::cipher::aes::{Aes, Aes128};
@@ -225,6 +254,47 @@ mod tests {
     /// RFC 5649 section 6, which is where the padded form comes from.
     /// The second case is the single-block one: seven bytes of
     /// message wrap into sixteen.
+    /// The kernel `under` names against the portable one: every
+    /// length from one byte up, which takes in the single-block form
+    /// and every amount of padding, both directions of the cipher,
+    /// and unwrapping what the other wrapped.
+    pub(crate) fn kernel(under: &features::Under) {
+        const MAX: usize = 67;
+        let key = Key::from([0x4eu8; 24]);
+        let plain: [u8; MAX] = core::array::from_fn(|i| (i * 11 + 3) as u8);
+        for forward in [true, false] {
+            let make = |ctx| {
+                if forward {
+                    Kwp::<Aes<24>>::new(ctx, &key)
+                } else {
+                    Kwp::<Aes<24>>::new_inverse(ctx, &key)
+                }
+            };
+            let kwp = make(under.ctx());
+            let reference = make(Context::portable());
+            for len in 1..=MAX {
+                let mut want = [0u8; MAX + 16];
+                let mut got = [0u8; MAX + 16];
+                let n = reference.wrap(&plain[..len], &mut want).unwrap();
+                assert_eq!(kwp.wrap(&plain[..len], &mut got).unwrap(), n);
+                assert_eq!(got[..n], want[..n], "{forward} {len}");
+
+                let mut back = [0u8; MAX + 8];
+                let m = kwp.unwrap(&want[..n], &mut back).unwrap();
+                assert_eq!(back[..m], plain[..len], "{forward} {len}");
+            }
+        }
+    }
+
+    /// A context that grants nothing gets the construction over the
+    /// cipher's own calls.
+    #[test]
+    fn the_portable_context_takes_the_portable_kernel() {
+        let key = Key::from([0u8; 16]);
+        let kwp = Kwp::<Aes128>::new(Context::portable(), &key);
+        assert_eq!(kwp.kernel(), crate::kernel::Kernel::Portable);
+    }
+
     #[test]
     fn rfc5649_vectors() {
         const KEK: &str = "5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8";
