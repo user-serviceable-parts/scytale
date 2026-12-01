@@ -468,16 +468,10 @@ macro_rules! tail {
                     $(concat!(
                         "vpxor ", $r, ", xmm8, [{data} + ", $off,
                         " - 16]"),)*
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    "vmovdqu xmm8, [{k}]",
-                    "vaesenc xmm0, xmm0, xmm8",
-                    $(concat!("vaesenc ", $r, ", ", $r, ", xmm8"),)*
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    "vmovdqu xmm8, [{k}]",
+                    crate::cipher::aes::x86_64::straight_middle!(
+                        vex, "vmovdqu", "xmm8", "vaesenc",
+                        ["xmm0" $(, $r)*]),
+                    "vmovdqu xmm8, [{last}]",
                     "vpxor xmm11, xmm8, [{data}]",
                     "vaesenclast xmm0, xmm0, xmm11",
                     "vmovdqu [{data}], xmm0",
@@ -487,11 +481,10 @@ macro_rules! tail {
                         "vmovdqu [{data} + ", $off, "], ", $r),)*
                     "vmovdqu [{register}], xmm10",
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     register = in(reg) register,
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     out("xmm0") _, out("xmm1") _, out("xmm2") _,
                     out("xmm3") _, out("xmm4") _, out("xmm5") _,
                     out("xmm6") _, out("xmm8") _, out("xmm10") _,

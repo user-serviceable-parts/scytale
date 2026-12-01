@@ -190,8 +190,10 @@ unsafe fn run(
 
 // The bodies below are hand-written so the instruction order can be
 // tuned. Block pairs live in ymm0..ymm7; round keys are broadcast
-// into ymm8 straight from the 128-bit key array. The middle rounds
-// loop over the key pointer, so one body serves all key sizes.
+// into ymm8 straight from the 128-bit key array. The tail bodies
+// have their rounds in line, for the reason given at
+// `straight_rounds!`; the groups of eight loop over the key pointer.
+// Either way one body serves all key sizes.
 // `vzeroupper` at the end of each avoids the SSE/AVX transition
 // penalty for whatever runs next.
 
@@ -209,23 +211,15 @@ macro_rules! body {
                     "vbroadcasti128 ymm8, [{rk}]",
                     $(concat!("vmovdqu ", $r, ", [{data} + ", $off, "]"),)+
                     $(concat!("vpxor ", $r, ", ", $r, ", ymm8"),)+
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    "vbroadcasti128 ymm8, [{k}]",
-                    $(concat!($mid, " ", $r, ", ", $r, ", ymm8"),)+
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    "vbroadcasti128 ymm8, [{k}]",
-                    $(concat!($last, " ", $r, ", ", $r, ", ymm8"),)+
+                    super::straight_rounds!(
+                        vex, "vbroadcasti128", "ymm8", $mid, $last,
+                        [$($r),+]),
                     $(concat!("vmovdqu [{data} + ", $off, "], ", $r),)+
                     "vzeroupper",
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
                     out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
                     out("ymm8") _,

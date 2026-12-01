@@ -723,25 +723,17 @@ macro_rules! tail {
                         $off, "]"),)+
                     "vmovdqu xmm8, [{rk}]",
                     $(concat!("vpxor ", $r, ", ", $r, ", xmm8"),)+
-                    "lea {k}, [{rk} + 16]",
-                    "mov {n}, {nr}",
-                    "2:",
-                    "vmovdqu xmm8, [{k}]",
-                    $(concat!("vaesenc ", $r, ", ", $r, ", xmm8"),)+
-                    "add {k}, 16",
-                    "dec {n}",
-                    "jnz 2b",
-                    "vmovdqu xmm8, [{k}]",
-                    $(concat!("vaesenclast ", $r, ", ", $r, ", xmm8"),)+
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        vex, "vmovdqu", "xmm8", "vaesenc", "vaesenclast",
+                        [$($r),+]),
                     $(concat!(
                         "vpxor ", $r, ", ", $r, ", [{data} + ", $off, "]\n",
                         "vmovdqu [{data} + ", $off, "], ", $r),)+
                     rk = in(reg) rk,
-                    nr = in(reg) rounds - 1,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
                     counter = in(reg) counter,
                     data = in(reg) data,
-                    k = out(reg) _,
-                    n = out(reg) _,
                     offs = sym OFFSETS,
                     out("xmm0") _, out("xmm1") _, out("xmm2") _,
                     out("xmm3") _, out("xmm4") _, out("xmm5") _,
