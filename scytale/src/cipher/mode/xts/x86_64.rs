@@ -35,6 +35,7 @@ use crate::cipher::BlockCipher;
 use crate::cipher::aes::x86_64::KeysEitherWay as Keys;
 pub(super) use crate::cipher::aes::x86_64::keys_either_way;
 use crate::kernel::Kernel;
+use core::mem::MaybeUninit;
 
 /// The block these loops work in.
 const BLOCK: usize = 16;
@@ -50,11 +51,19 @@ const WIDE_GROUP: usize = 2 * REGISTERS;
 
 /// The tweaks for one group, as the loops want to read them: one to a
 /// block, in the order the blocks come.
-struct Tweaks([[u8; BLOCK]; WIDE_GROUP]);
+///
+/// Never cleared before use. A call fills only the tweaks its blocks
+/// need, and clearing two groups' worth first cost a one-block call
+/// more than its cipher work did.
+struct Tweaks(MaybeUninit<[[u8; BLOCK]; WIDE_GROUP]>);
 
 impl Tweaks {
-    fn zeroed() -> Self {
-        Tweaks([[0u8; BLOCK]; WIDE_GROUP])
+    fn new() -> Self {
+        Tweaks(MaybeUninit::uninit())
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr().cast()
     }
 }
 
@@ -71,8 +80,12 @@ impl Tweaks {
 /// path: some twenty cycles a group, a fifth of the wide loop's rate
 /// and a third of the narrow one's.
 fn fill(tweaks: &mut Tweaks, take: usize, mut value: u128) -> u128 {
-    for tweak in tweaks.0[..take].iter_mut() {
-        *tweak = value.to_le_bytes();
+    debug_assert!(take <= WIDE_GROUP);
+    let first = tweaks.0.as_mut_ptr().cast::<[u8; BLOCK]>();
+    for i in 0..take.min(WIDE_GROUP) {
+        // SAFETY: `i` is below `WIDE_GROUP`, the number of tweaks the
+        // buffer holds, and a byte array may be written anywhere.
+        unsafe { first.add(i).write(value.to_le_bytes()) };
         value = super::alpha(value);
     }
     value
@@ -151,7 +164,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
         // group's tweaks worked out before the current group is run:
         // the chain is on the integer ports and the cipher on the
         // vector ones, so one covers the other.
-        let mut buf = [Tweaks::zeroed(), Tweaks::zeroed()];
+        let mut buf = [Tweaks::new(), Tweaks::new()];
         let mut slot = 0usize;
         let mut value = u128::from_le_bytes(*t);
 
@@ -187,12 +200,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
             // handles and lie within `data`, and the buffer holds one
             // tweak for each of them.
             unsafe {
-                body(
-                    rk,
-                    rounds,
-                    buf[slot].0.as_ptr().cast::<u8>(),
-                    base.add(done * BLOCK),
-                );
+                body(rk, rounds, buf[slot].as_ptr(), base.add(done * BLOCK));
             }
             done += take;
             slot = 1 - slot;
