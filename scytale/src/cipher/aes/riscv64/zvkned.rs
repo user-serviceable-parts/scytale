@@ -337,9 +337,10 @@ unsafe fn sub_word(w: u32) -> u32 {
 // loops: set vl for up to a whole LMUL=8 register group of blocks,
 // load them into v8..v15, run the rounds with the `.vs` forms (one
 // key group applied to every block group), store, advance. `avl` is
-// counted in 32-bit elements, four per block, so every `vl` is a
-// whole number of blocks. The `.option arch` directive only tells the
-// assembler the instructions are allowed.
+// counted in 32-bit elements, four per block, and no pass asks for
+// more than a register group holds, so every `vl` is exactly what
+// was asked for and a whole number of blocks. The `.option arch`
+// directive only tells the assembler the instructions are allowed.
 
 /// Defines `fn $name(rk, data, blocks)` running the rounds given as
 /// (instruction, key register) pairs.
@@ -385,8 +386,18 @@ macro_rules! vaes_body {
                     "vle32.v v29, ({rk})",
                     "addi {rk}, {rk}, 16",
                     "vle32.v v30, ({rk})",
+                    // Never ask for more than a register group holds. Asked
+                    // for more than that and less than twice it, a processor
+                    // may hand back any length from half the request up, and
+                    // one that is not a whole number of blocks is not a
+                    // length these instructions can run at.
+                    "vsetvli {max}, zero, e32, m8, ta, ma",
                     "2:",
-                    "vsetvli {vl}, {avl}, e32, m8, ta, ma",
+                    "mv {vl}, {avl}",
+                    "bltu {avl}, {max}, 3f",
+                    "mv {vl}, {max}",
+                    "3:",
+                    "vsetvli {vl}, {vl}, e32, m8, ta, ma",
                     "vle32.v v8, ({data})",
                     concat!("vaesz.vs v8, ", $first),
                     $(concat!($midop, " v8, ", $mid),)*
@@ -401,6 +412,7 @@ macro_rules! vaes_body {
                     data = inout(reg) data => _,
                     avl = inout(reg) 4 * blocks => _,
                     vl = out(reg) _,
+                    max = out(reg) _,
                     t = out(reg) _,
                     out("v8") _, out("v9") _, out("v10") _, out("v11") _,
                     out("v12") _, out("v13") _, out("v14") _, out("v15") _,

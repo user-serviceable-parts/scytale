@@ -645,6 +645,16 @@ jobs:
             cpu: max
             expect_all: 1
             whole: 1
+          # The same processor, answering a request for between one
+          # and two register groups with half of it and not a whole
+          # group. The vector specification allows either and QEMU
+          # otherwise only does the second, so a loop that takes its
+          # length from what is left to do would never meet a length
+          # it did not expect: one that is not a whole number of
+          # blocks, which the vector AES instructions cannot run at.
+          - arch: riscv64
+            cpu: max,rvv_vl_half_avl=true
+            expect_all: 1
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld

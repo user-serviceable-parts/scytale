@@ -489,7 +489,19 @@ macro_rules! siv_body {
                     "vle32.v v30, ({rk})",
                     // Element `i` is word `i & 3` of block `i >> 2`,
                     // and word 0 is the counter.
-                    "vsetvli {vl}, {avl}, e32, m4, ta, ma",
+                    // Never ask for more than a register group holds. Asked
+                    // for more than that and less than twice it, a processor
+                    // may hand back any length from half the request up, and
+                    // one that is not a whole number of blocks is not a
+                    // length these instructions can run at.
+                    // The counters also step by the first pass's length, so
+                    // every pass but the last has to be that long.
+                    "vsetvli {max}, zero, e32, m4, ta, ma",
+                    "mv {vl}, {avl}",
+                    "bltu {avl}, {max}, 4f",
+                    "mv {vl}, {max}",
+                    "4:",
+                    "vsetvli {vl}, {vl}, e32, m4, ta, ma",
                     "vid.v v8",
                     "vand.vi v12, v8, 3",
                     "vsrl.vi v8, v8, 2",
@@ -505,7 +517,11 @@ macro_rules! siv_body {
                     "vmseq.vi v0, v12, 0",
                     "vmerge.vxm v4, v4, {t}, v0",
                     "2:",
-                    "vsetvli {vl}, {avl}, e32, m4, ta, ma",
+                    "mv {vl}, {avl}",
+                    "bltu {avl}, {max}, 5f",
+                    "mv {vl}, {max}",
+                    "5:",
+                    "vsetvli {vl}, {vl}, e32, m4, ta, ma",
                     "vmv.v.v v12, v8",
                     concat!("vaesz.vs v12, ", $first),
                     $(concat!("vaesem.vs v12, ", $mid),)*
@@ -527,6 +543,7 @@ macro_rules! siv_body {
                     data = inout(reg) data => _,
                     avl = inout(reg) 4 * blocks => _,
                     vl = out(reg) _,
+                    max = out(reg) _,
                     t = out(reg) _,
                     out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                     out("v4") _, out("v5") _, out("v6") _, out("v7") _,
