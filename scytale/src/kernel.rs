@@ -84,6 +84,16 @@ crate::features::kernels! {
         Portable => (),
     ];
 
+    /// The kernel of the wrapping function KW and KWP share. The
+    /// loop is VEX-encoded, as CBC's are, and chains, so there is no
+    /// wider form; only x86-64 has it so far.
+    pub(crate) const KW for kw
+        tested by crate::cipher::mode::kw::tests::kernel = [
+        #[cfg(target_arch = "x86_64")]
+        Aesni => (x86_64: Aes, Ssse3, Avx),
+        Portable => (),
+    ];
+
     /// CTR's kernels, best first: CBC's, and on RISC-V the vector
     /// loop, which reverses the counters with `vrev8` from Zvkb.
     pub(crate) const CTR for ctr
@@ -153,7 +163,7 @@ mod tests {
     use crate::aead::{Ccm, Gcm, GcmSiv, ccm, gcm, gcm_siv, ghash};
     use crate::cipher::aes::Aes128;
     use crate::cipher::mode::{
-        Cbc, Cfb128, Ctr, Ofb, Xts, cbc, cfb128, ctr, ofb, xts,
+        Cbc, Cfb128, Ctr, Kw, Kwp, Ofb, Xts, cbc, cfb128, ctr, kw, ofb, xts,
     };
     use crate::features::{self, Features};
 
@@ -184,6 +194,18 @@ mod tests {
                 ofb::KERNELS,
                 Ofb::<Aes128>::profiles(),
                 ofb.kernel(),
+            );
+            let wrap = Kw::<Aes128>::new(Context::default(), &key);
+            features::dispatches(
+                kw::KERNELS,
+                Kw::<Aes128>::profiles(),
+                wrap.kernel(),
+            );
+            let padded = Kwp::<Aes128>::new(Context::default(), &key);
+            features::dispatches(
+                kw::KERNELS,
+                Kwp::<Aes128>::profiles(),
+                padded.kernel(),
             );
             let ctr = Ctr::<Aes128>::new(Context::default(), &key);
             features::dispatches(
@@ -231,6 +253,7 @@ mod tests {
             cbc::KERNELS,
             cfb128::KERNELS,
             ofb::KERNELS,
+            kw::KERNELS,
             ctr::KERNELS,
             xts::KERNELS,
             gcm::KERNELS,
