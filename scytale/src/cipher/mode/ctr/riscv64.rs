@@ -13,9 +13,11 @@
 //!
 //! `vsetvli` sets the vector length from what is left to do, so one
 //! call covers a run of any length and there is nothing to round up to
-//! and no tail body to write: a register group at `LMUL=8` holds eight
+//! and no tail body to write: a register group at `LMUL=4` holds four
 //! blocks on a 128-bit machine and proportionally more on a wider one,
-//! and the last pass simply runs short.
+//! and the last pass simply runs short. No pass asks for more than a
+//! group holds, because only then is the length that comes back sure
+//! to be the one asked for.
 //!
 //! # The counter field
 //!
@@ -199,7 +201,19 @@ macro_rules! counter_body {
                     // The counters, and the step from one pass to the
                     // next, built once. Element `i` is word `i & 3` of
                     // block `i >> 2`, and word 3 is the counter.
-                    "vsetvli {vl}, {avl}, e32, m4, ta, ma",
+                    // Never ask for more than a register group holds. Asked
+                    // for more than that and less than twice it, a processor
+                    // may hand back any length from half the request up, and
+                    // one that is not a whole number of blocks is not a
+                    // length these instructions can run at.
+                    // The counters also step by the first pass's length, so
+                    // every pass but the last has to be that long.
+                    "vsetvli {max}, zero, e32, m4, ta, ma",
+                    "mv {vl}, {avl}",
+                    "bltu {avl}, {max}, 4f",
+                    "mv {vl}, {max}",
+                    "4:",
+                    "vsetvli {vl}, {vl}, e32, m4, ta, ma",
                     "vid.v v8",
                     "vand.vi v12, v8, 3",
                     "vsrl.vi v8, v8, 2",
@@ -215,7 +229,11 @@ macro_rules! counter_body {
                     "vmseq.vi v0, v12, 3",
                     "vmerge.vxm v4, v4, {t}, v0",
                     "2:",
-                    "vsetvli {vl}, {avl}, e32, m4, ta, ma",
+                    "mv {vl}, {avl}",
+                    "bltu {avl}, {max}, 5f",
+                    "mv {vl}, {max}",
+                    "5:",
+                    "vsetvli {vl}, {vl}, e32, m4, ta, ma",
                     "vmv.v.v v12, v8",
                     "vrev8.v v12, v12",
                     concat!("vaesz.vs v12, ", $first),
@@ -240,6 +258,7 @@ macro_rules! counter_body {
                     data = inout(reg) data => _,
                     avl = inout(reg) 4 * blocks => _,
                     vl = out(reg) _,
+                    max = out(reg) _,
                     t = out(reg) _,
                     out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                     out("v4") _, out("v5") _, out("v6") _, out("v7") _,
