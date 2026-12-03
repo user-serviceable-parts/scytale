@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 
 use rustls::Error;
 use rustls::crypto::kx::{
-    ActiveKeyExchange, CompletedKeyExchange, Hybrid, HybridLayout, NamedGroup,
-    SharedSecret, StartedKeyExchange, SupportedKxGroup,
+    ActiveKeyExchange, CompletedKeyExchange, Hybrid, HybridKeyExchange,
+    HybridLayout, NamedGroup, SharedSecret, StartedKeyExchange,
+    SupportedKxGroup,
 };
 use rustls::error::PeerMisbehaved;
 use scytale::kem::ml_kem;
@@ -25,11 +26,31 @@ pub static SECP256R1: &dyn SupportedKxGroup = &P256Group;
 /// ECDH over P-384, `secp384r1`.
 pub static SECP384R1: &dyn SupportedKxGroup = &P384Group;
 
+/// ECDH over P-521, `secp521r1`.
+pub static SECP521R1: &dyn SupportedKxGroup = &P521Group;
+
 /// ML-KEM-768 alone (FIPS 203).
 pub static MLKEM768: &dyn SupportedKxGroup = &MlKem768Group;
 
-/// ML-KEM-1024 alone (FIPS 203).
+/// ML-KEM-1024 alone (FIPS 203): the one key establishment CNSA 2.0
+/// allows (draft-becker-cnsa2-tls-profile).
 pub static MLKEM1024: &dyn SupportedKxGroup = &MlKem1024Group;
+
+/// [`MLKEM1024`], whose client also sends a share for
+/// [`X25519MLKEM768`] when the provider has that group too.
+///
+/// CNSA 2.0 wants the ML-KEM-1024 share first, and few servers have
+/// that group yet: sent alone it would cost most handshakes a
+/// `HelloRetryRequest`. The second share is for the post-quantum
+/// group servers do have, so a server with either answers at once,
+/// and none is handed a classical share to settle for. It costs the
+/// client a second key generation and 1216 more bytes of
+/// `ClientHello`. A server sees and answers plain ML-KEM-1024.
+pub static MLKEM1024_WITH_X25519MLKEM768: &dyn SupportedKxGroup =
+    &WithSecondShare {
+        group: MLKEM1024,
+        second: X25519MLKEM768,
+    };
 
 /// X25519 and ML-KEM-768 together: secure if either is.
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid {
@@ -57,9 +78,9 @@ pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &Hybrid {
     },
 };
 
-/// P-384 and ML-KEM-1024 together: the hybrid at the strength CNSA
-/// 2.0 asks for. Its client share is about 1.7 KB, so it is not a
-/// default; the classical part comes first, as for P-256.
+/// P-384 and ML-KEM-1024 together: CNSA 1.0's curve over CNSA 2.0's
+/// KEM, though neither profile names the pair. The classical part
+/// comes first, as for P-256.
 pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &Hybrid {
     classical: SECP384R1,
     post_quantum: MLKEM1024,
@@ -202,6 +223,7 @@ macro_rules! ecdh_group {
 
 ecdh_group!(P256Group, P256Active, p256, secp256r1);
 ecdh_group!(P384Group, P384Active, p384, secp384r1);
+ecdh_group!(P521Group, P521Active, p521, secp521r1);
 
 /// ML-KEM as a key exchange (draft-ietf-tls-mlkem): the client's
 /// share is an encapsulation key and the server's a ciphertext to it.
@@ -291,6 +313,81 @@ macro_rules! ml_kem_group {
 ml_kem_group!(MlKem768Group, MlKem768Active, ml_kem_768, MLKEM768);
 ml_kem_group!(MlKem1024Group, MlKem1024Active, ml_kem_1024, MLKEM1024);
 
+/// A group whose client sends a second group's share beside its own.
+///
+/// rustls sends one key share, and a second only for the component a
+/// [`HybridKeyExchange`] names. That is meant for a hybrid's
+/// classical half; here it carries a whole other group, which the
+/// trait allows: the component is any group in the provider's list
+/// that the exchange can complete by itself.
+#[derive(Debug)]
+struct WithSecondShare {
+    group: &'static dyn SupportedKxGroup,
+    second: &'static dyn SupportedKxGroup,
+}
+
+impl SupportedKxGroup for WithSecondShare {
+    fn start(&self) -> Result<StartedKeyExchange, Error> {
+        Ok(StartedKeyExchange::Hybrid(Box::new(TwoShares {
+            first: self.group.start()?.into_single(),
+            second: self.second.start()?.into_single(),
+        })))
+    }
+
+    // A server answers the one share it chose, and never starts the
+    // second group.
+    fn start_and_complete(
+        &self,
+        client_share: &[u8],
+    ) -> Result<CompletedKeyExchange, Error> {
+        self.group.start_and_complete(client_share)
+    }
+
+    fn name(&self) -> NamedGroup {
+        self.group.name()
+    }
+}
+
+struct TwoShares {
+    first: Box<dyn ActiveKeyExchange>,
+    second: Box<dyn ActiveKeyExchange>,
+}
+
+impl ActiveKeyExchange for TwoShares {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        self.first.complete(peer)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.first.pub_key()
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.first.group()
+    }
+}
+
+impl HybridKeyExchange for TwoShares {
+    fn component(&self) -> (NamedGroup, &[u8]) {
+        (self.second.group(), self.second.pub_key())
+    }
+
+    fn complete_component(
+        self: Box<Self>,
+        peer: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        self.second.complete(peer)
+    }
+
+    fn as_key_exchange(&self) -> &(dyn ActiveKeyExchange + 'static) {
+        self.first.as_ref()
+    }
+
+    fn into_key_exchange(self: Box<Self>) -> Box<dyn ActiveKeyExchange> {
+        self.first
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,8 +401,10 @@ mod tests {
             X25519,
             SECP256R1,
             SECP384R1,
+            SECP521R1,
             MLKEM768,
             MLKEM1024,
+            MLKEM1024_WITH_X25519MLKEM768,
             X25519MLKEM768,
             SECP256R1MLKEM768,
             SECP384R1MLKEM1024,
@@ -333,7 +432,9 @@ mod tests {
                 Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))
             )
         };
-        for group in [X25519, SECP256R1, SECP384R1, MLKEM768, MLKEM1024] {
+        for group in
+            [X25519, SECP256R1, SECP384R1, SECP521R1, MLKEM768, MLKEM1024]
+        {
             let client = group.start().unwrap().into_single();
             assert!(invalid(client.complete(&[1, 2, 3])), "{:?}", group.name());
         }
@@ -381,5 +482,31 @@ mod tests {
             .start_and_complete(client.pub_key())
             .unwrap();
         assert_eq!(server.pub_key.len(), 97 + 1568);
+    }
+
+    /// The two-share group is ML-KEM-1024 to a server, and its client
+    /// holds a second share that X25519MLKEM768 completes.
+    #[test]
+    fn second_share_completes_alone() {
+        let group = MLKEM1024_WITH_X25519MLKEM768;
+        assert_eq!(group.name(), NamedGroup::MLKEM1024);
+        let StartedKeyExchange::Hybrid(client) = group.start().unwrap() else {
+            panic!("one share only");
+        };
+        assert_eq!(client.group(), NamedGroup::MLKEM1024);
+        assert_eq!(client.pub_key().len(), 1568);
+        let (second, share) = client.component();
+        assert_eq!(second, NamedGroup::X25519MLKEM768);
+        assert_eq!(share.len(), 1184 + 32);
+        // A server that has only the second group answers that share.
+        let server = X25519MLKEM768.start_and_complete(share).unwrap();
+        let secret = client.complete_component(&server.pub_key).unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+        // A server that has the first answers it, as plain ML-KEM-1024
+        // would be answered.
+        let client = group.start().unwrap();
+        let server = MLKEM1024.start_and_complete(client.pub_key()).unwrap();
+        let secret = client.into_single().complete(&server.pub_key).unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
     }
 }

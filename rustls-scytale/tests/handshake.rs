@@ -12,7 +12,7 @@ use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer,
     PrivateSec1KeyDer, ServerName,
 };
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{PreferServerOrder, WebPkiClientVerifier};
 use rustls::{
     ClientConfig, ClientSide, Connection, HandshakeKind, RootCertStore,
     ServerConfig, ServerSide, SupportedCipherSuite, Tcp, VecInput,
@@ -351,29 +351,630 @@ fn every_key_exchange_group() {
     }
 }
 
-/// The defaults agree on the hybrid, TLS 1.3 and AES-128-GCM.
+/// Where an algorithm stands in the order of the defaults: 0 for
+/// CNSA 2.0, 1 for CNSA 1.0, 2 for the rest NIST approves, 3 for
+/// what it does not. Every name is listed, so that an algorithm
+/// added later must be placed before this compiles its verdict.
+fn tier(name: &str) -> u8 {
+    match name {
+        "TLS13_AES_256_GCM_SHA384" | "MLKEM1024" | "ML_DSA_87" => 0,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        | "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        | "secp384r1"
+        | "ECDSA_NISTP384_SHA384"
+        | "RSA_PSS_SHA384"
+        | "RSA_PKCS1_SHA384" => 1,
+        "TLS13_AES_128_GCM_SHA256"
+        | "TLS13_AES_128_CCM_SHA256"
+        | "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        | "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        | "TLS_ECDHE_ECDSA_WITH_AES_256_CCM"
+        | "TLS_ECDHE_ECDSA_WITH_AES_128_CCM"
+        | "secp384r1MLKEM1024"
+        | "X25519MLKEM768"
+        | "secp256r1MLKEM768"
+        | "MLKEM768"
+        | "secp521r1"
+        | "secp256r1"
+        | "ML_DSA_65"
+        | "ML_DSA_44"
+        | "ECDSA_NISTP521_SHA512"
+        | "ECDSA_NISTP256_SHA256"
+        | "ED25519"
+        | "RSA_PSS_SHA512"
+        | "RSA_PSS_SHA256"
+        | "RSA_PKCS1_SHA512"
+        | "RSA_PKCS1_SHA256" => 2,
+        "TLS13_CHACHA20_POLY1305_SHA256"
+        | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        | "X25519" => 3,
+        other => panic!("{other} has no place in the order"),
+    }
+}
+
+/// No default list steps back up the order: CNSA 2.0, CNSA 1.0, what
+/// else NIST approves, the rest. Among the groups a post-quantum one
+/// outranks every classical one first, whatever their tiers; and the
+/// `ALL_*` lists open with the defaults, in the same order.
 #[test]
-fn defaults_negotiate_post_quantum() {
+fn defaults_follow_the_order() {
+    fn ascending<K: PartialOrd + std::fmt::Debug>(keys: &[K]) {
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
+    }
+    let names13 = |suites: &[&rustls::Tls13CipherSuite]| {
+        suites
+            .iter()
+            .map(|s| format!("{:?}", s.common.suite))
+            .collect::<Vec<_>>()
+    };
+    let names12 = |suites: &[&rustls::Tls12CipherSuite]| {
+        suites
+            .iter()
+            .map(|s| format!("{:?}", s.common.suite))
+            .collect::<Vec<_>>()
+    };
+    let groups = |groups: &[&dyn SupportedKxGroup]| {
+        groups
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect::<Vec<_>>()
+    };
+    let tiers =
+        |names: &[String]| names.iter().map(|n| tier(n)).collect::<Vec<_>>();
+
+    let default13 = names13(provider::DEFAULT_TLS13_CIPHER_SUITES);
+    let default12 = names12(provider::DEFAULT_TLS12_CIPHER_SUITES);
+    let default_groups = groups(provider::DEFAULT_KX_GROUPS);
+    ascending(&tiers(&default13));
+    ascending(&tiers(&default12));
+    assert_eq!(tier(&default13[0]), 0);
+    assert_eq!(tier(&default12[0]), 1);
+
+    let classical = |name: &String| !name.contains("MLKEM");
+    let ranked = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| (classical(n), tier(n)))
+            .collect::<Vec<_>>()
+    };
+    ascending(&ranked(&default_groups));
+    assert_eq!(default_groups[0], "MLKEM1024");
+    let all_groups = groups(provider::ALL_KX_GROUPS);
+    ascending(&ranked(&all_groups));
+
+    let schemes = provider::SUPPORTED_SIG_ALGS
+        .supported_schemes()
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect::<Vec<_>>();
+    ascending(&tiers(&schemes));
+    assert_eq!(schemes[0], "ML_DSA_87");
+
+    let all13 = names13(provider::ALL_TLS13_CIPHER_SUITES);
+    let all12 = names12(provider::ALL_TLS12_CIPHER_SUITES);
+    assert_eq!(all13[..default13.len()], default13);
+    assert_eq!(all12[..default12.len()], default12);
+    for group in &default_groups {
+        assert!(all_groups.contains(group), "{group}");
+    }
+}
+
+/// What a handshake settled on: group, suite, and whether it took
+/// a `HelloRetryRequest`.
+fn settled(pair: &Pair) -> (String, String, HandshakeKind) {
+    let conn = &pair.client.conn;
+    (
+        format!("{:?}", conn.negotiated_key_exchange_group().unwrap().name()),
+        format!("{:?}", conn.negotiated_cipher_suite().unwrap().suite()),
+        conn.handshake_kind().unwrap(),
+    )
+}
+
+/// Whether the handshake fails, on either side.
+fn refused(client: ClientConfig, server: ServerConfig) -> bool {
+    let mut pair = Pair::start(&Arc::new(client), &Arc::new(server));
+    (0..4).any(|_| pair.round().is_err())
+}
+
+/// The default provider with these suites and groups in place of its
+/// own.
+fn limited(
+    suites: &[SupportedCipherSuite],
+    groups: &[&'static dyn SupportedKxGroup],
+) -> Arc<CryptoProvider> {
+    let mut tls13 = Vec::new();
+    let mut tls12 = Vec::new();
+    for suite in suites {
+        match suite {
+            SupportedCipherSuite::Tls13(s) => tls13.push(*s),
+            SupportedCipherSuite::Tls12(s) => tls12.push(*s),
+            _ => unreachable!("only TLS 1.2 and 1.3"),
+        }
+    }
+    Arc::new(CryptoProvider {
+        tls13_cipher_suites: tls13.into(),
+        tls12_cipher_suites: tls12.into(),
+        kx_groups: groups.to_vec().into(),
+        ..provider::DEFAULT_PROVIDER
+    })
+}
+
+fn tls13(suite: &'static rustls::Tls13CipherSuite) -> SupportedCipherSuite {
+    SupportedCipherSuite::Tls13(suite)
+}
+
+fn tls12(suite: &'static rustls::Tls12CipherSuite) -> SupportedCipherSuite {
+    SupportedCipherSuite::Tls12(suite)
+}
+
+/// The defaults agree on what CNSA 2.0 asks for, with no retry:
+/// TLS 1.3, AES-256-GCM, ML-KEM-1024 and an ML-DSA-87 signature.
+#[test]
+fn defaults_negotiate_cnsa2() {
     let provider = Arc::new(provider::DEFAULT_PROVIDER);
-    let server = Arc::new(server_config(&provider, "ed25519", false));
-    let client = Arc::new(client_config(&provider, "ed25519", false));
+    let server = Arc::new(server_config(&provider, "ml-dsa-87", false));
+    let client = Arc::new(client_config(&provider, "ml-dsa-87", false));
     let mut pair = Pair::connect(&client, &server);
     assert_eq!(
-        pair.client
-            .conn
-            .negotiated_key_exchange_group()
-            .map(|g| g.name()),
-        Some(provider::kx_group::X25519MLKEM768.name())
+        settled(&pair),
+        (
+            "MLKEM1024".into(),
+            "TLS13_AES_256_GCM_SHA384".into(),
+            HandshakeKind::Full
+        )
     );
     assert_eq!(
         pair.client.conn.protocol_version(),
         Some(ProtocolVersion::TLSv1_3)
     );
+    pair.exchange();
+}
+
+/// A default client still reaches servers with none of CNSA: at
+/// once where the server has X25519MLKEM768, whose share the client
+/// also sent, and after one retry where it has only another group.
+#[test]
+fn defaults_reach_servers_without_cnsa() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    let defaults = Arc::new(provider::DEFAULT_PROVIDER);
+    for (suite, group, name, kind) in [
+        (
+            tls13(cs::TLS13_AES_128_GCM_SHA256),
+            kx::X25519MLKEM768,
+            "X25519MLKEM768",
+            HandshakeKind::Full,
+        ),
+        (
+            tls13(cs::TLS13_CHACHA20_POLY1305_SHA256),
+            kx::SECP384R1MLKEM1024,
+            "secp384r1MLKEM1024",
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        (
+            tls13(cs::TLS13_AES_128_GCM_SHA256),
+            kx::SECP384R1,
+            "secp384r1",
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        (
+            tls13(cs::TLS13_AES_128_GCM_SHA256),
+            kx::SECP521R1,
+            "secp521r1",
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        (
+            tls13(cs::TLS13_CHACHA20_POLY1305_SHA256),
+            kx::X25519,
+            "X25519",
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+        // TLS 1.2 has no retry: the server picks from the list.
+        (
+            tls12(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256),
+            kx::SECP256R1,
+            "secp256r1",
+            HandshakeKind::Full,
+        ),
+        (
+            tls12(cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
+            kx::X25519,
+            "X25519",
+            HandshakeKind::Full,
+        ),
+    ] {
+        let server = limited(&[suite], &[group]);
+        let server = Arc::new(server_config(&server, "rsa-2048", false));
+        // A client new to the server: one that has met it sends the
+        // share it chose last time.
+        let client = Arc::new(client_config(&defaults, "rsa-2048", false));
+        let mut pair = Pair::connect(&client, &server);
+        assert_eq!(
+            settled(&pair),
+            (name.into(), format!("{:?}", suite.suite()), kind)
+        );
+        pair.exchange();
+    }
+}
+
+/// The fields of a `ClientHello` that say what is preferred.
+struct Hello {
+    suites: Vec<u16>,
+    extensions: Vec<(u16, Vec<u8>)>,
+}
+
+impl Hello {
+    /// From the first flight of a client: one record, one message.
+    fn parse(flight: &[u8]) -> Self {
+        let u16_at = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+        assert_eq!(flight[0], 22, "a handshake record");
+        let record = &flight[5..5 + u16_at(flight, 3) as usize];
+        assert_eq!(record[0], 1, "a ClientHello");
+        // Past the message header, the version and the random.
+        let mut rest = &record[4 + 2 + 32..];
+        rest = &rest[1 + rest[0] as usize..];
+        let n = u16_at(rest, 0) as usize;
+        let suites = rest[2..2 + n].chunks(2).map(|c| u16_at(c, 0)).collect();
+        rest = &rest[2 + n..];
+        rest = &rest[1 + rest[0] as usize..];
+        let n = u16_at(rest, 0) as usize;
+        let mut rest = &rest[2..2 + n];
+        let mut extensions = Vec::new();
+        while !rest.is_empty() {
+            let n = u16_at(rest, 2) as usize;
+            extensions.push((u16_at(rest, 0), rest[4..4 + n].to_vec()));
+            rest = &rest[4 + n..];
+        }
+        Hello { suites, extensions }
+    }
+
+    fn extension(&self, kind: u16) -> Option<&[u8]> {
+        self.extensions
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, body)| &body[..])
+    }
+
+    /// A list of 16-bit values behind a 16-bit length.
+    fn list(&self, kind: u16) -> Vec<u16> {
+        let body = self.extension(kind).unwrap();
+        body[2..]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    /// The groups of the key shares, in order, with each share's
+    /// length.
+    fn key_shares(&self) -> Vec<(u16, usize)> {
+        let body = self.extension(51).unwrap();
+        let mut rest = &body[2..];
+        let mut shares = Vec::new();
+        while !rest.is_empty() {
+            let n = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+            shares.push((u16::from_be_bytes([rest[0], rest[1]]), n));
+            rest = &rest[4 + n..];
+        }
+        shares
+    }
+}
+
+const SUPPORTED_GROUPS: u16 = 10;
+const SIGNATURE_ALGORITHMS: u16 = 13;
+const EARLY_DATA: u16 = 42;
+const PSK_KEY_EXCHANGE_MODES: u16 = 45;
+const TLS13_AES_256_GCM_SHA384: u16 = 0x1302;
+const MLKEM1024: u16 = 0x0202;
+const X25519MLKEM768: u16 = 0x11ec;
+const ML_DSA_87: u16 = 0x0906;
+
+fn hello(provider: CryptoProvider) -> Hello {
+    let provider = Arc::new(provider);
+    let client = Arc::new(client_config(&provider, "ml-dsa-87", false));
+    let server = Arc::new(server_config(&provider, "ml-dsa-87", false));
+    Hello::parse(&Pair::start(&client, &server).client.output)
+}
+
+/// What draft-becker-cnsa2-tls-profile asks of a `ClientHello`, read
+/// off the wire: AES-256-GCM-SHA384 the first suite (section 7.1),
+/// ML-KEM-1024 the first group and the first key share (7.2),
+/// ML-DSA-87 the first signature scheme (8.1), no early data (12),
+/// and resumption with a fresh key exchange only (10).
+#[test]
+fn client_hello_puts_cnsa2_first() {
+    for provider in [
+        provider::DEFAULT_PROVIDER,
+        provider::CNSA_PROVIDER,
+        provider::CNSA2_PROVIDER,
+    ] {
+        let hello = hello(provider);
+        assert_eq!(hello.suites[0], TLS13_AES_256_GCM_SHA384);
+        assert_eq!(hello.list(SUPPORTED_GROUPS)[0], MLKEM1024);
+        assert_eq!(hello.key_shares()[0], (MLKEM1024, 1568));
+        assert_eq!(hello.list(SIGNATURE_ALGORITHMS)[0], ML_DSA_87);
+        assert!(hello.extension(EARLY_DATA).is_none());
+        // One mode, psk_dhe_ke.
+        assert_eq!(hello.extension(PSK_KEY_EXCHANGE_MODES), Some(&[1, 1][..]));
+    }
+}
+
+/// The default client sends a second share, for X25519MLKEM768; a
+/// client held to CNSA sends the one.
+#[test]
+fn second_key_share_is_the_defaults_alone() {
     assert_eq!(
-        pair.client.conn.negotiated_cipher_suite(),
-        Some(SupportedCipherSuite::Tls13(
-            provider::cipher_suite::TLS13_AES_128_GCM_SHA256
-        ))
+        hello(provider::DEFAULT_PROVIDER).key_shares(),
+        [(MLKEM1024, 1568), (X25519MLKEM768, 1216)]
+    );
+    for provider in [provider::CNSA_PROVIDER, provider::CNSA2_PROVIDER] {
+        assert_eq!(hello(provider).key_shares(), [(MLKEM1024, 1568)]);
+    }
+}
+
+/// The strict providers offer what their profiles name and nothing
+/// else.
+#[test]
+fn cnsa_providers_offer_only_cnsa() {
+    const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+    const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+    const RSA_PKCS1_SHA384: u16 = 0x0501;
+    const SECP384R1: u16 = 0x0018;
+    const ECDHE_ECDSA_AES_256_GCM_SHA384: u16 = 0xc02c;
+    const ECDHE_RSA_AES_256_GCM_SHA384: u16 = 0xc030;
+    // rustls adds the renegotiation signal to a TLS 1.2 offer.
+    const EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
+
+    let hello2 = hello(provider::CNSA2_PROVIDER);
+    assert_eq!(hello2.suites, [TLS13_AES_256_GCM_SHA384]);
+    assert_eq!(hello2.list(SUPPORTED_GROUPS), [MLKEM1024]);
+    assert_eq!(hello2.list(SIGNATURE_ALGORITHMS), [ML_DSA_87]);
+
+    let hello1 = hello(provider::CNSA_PROVIDER);
+    assert_eq!(
+        hello1.suites,
+        [
+            TLS13_AES_256_GCM_SHA384,
+            ECDHE_ECDSA_AES_256_GCM_SHA384,
+            ECDHE_RSA_AES_256_GCM_SHA384,
+            EMPTY_RENEGOTIATION_INFO_SCSV,
+        ]
+    );
+    assert_eq!(hello1.list(SUPPORTED_GROUPS), [MLKEM1024, SECP384R1]);
+    assert_eq!(
+        hello1.list(SIGNATURE_ALGORITHMS),
+        [
+            ML_DSA_87,
+            ECDSA_SECP384R1_SHA384,
+            RSA_PSS_RSAE_SHA384,
+            RSA_PKCS1_SHA384,
+        ]
+    );
+}
+
+/// The provider held to CNSA 2.0 connects to itself, resumes, and
+/// refuses every peer that lacks one part of the profile, as client
+/// and as server.
+#[test]
+fn cnsa2_only() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    let strict = Arc::new(provider::CNSA2_PROVIDER);
+    let server = Arc::new(server_config(&strict, "ml-dsa-87", false));
+    let client = Arc::new(client_config(&strict, "ml-dsa-87", false));
+    let mut pair = Pair::connect(&client, &server);
+    assert_eq!(
+        settled(&pair),
+        (
+            "MLKEM1024".into(),
+            "TLS13_AES_256_GCM_SHA384".into(),
+            HandshakeKind::Full
+        )
+    );
+    pair.exchange();
+    let second = Pair::connect(&client, &server);
+    assert_eq!(
+        second.client.conn.handshake_kind(),
+        Some(HandshakeKind::Resumed)
+    );
+
+    // A peer with every part but one: the suite, the group, the
+    // version.
+    let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
+    let lacking = [
+        limited(&[tls13(cs::TLS13_AES_128_GCM_SHA256)], &[kx::MLKEM1024]),
+        limited(
+            &[tls13(cs::TLS13_CHACHA20_POLY1305_SHA256)],
+            &[kx::MLKEM1024],
+        ),
+        limited(&[aes256], &[kx::X25519MLKEM768]),
+        limited(&[aes256], &[kx::SECP384R1MLKEM1024]),
+        limited(&[aes256], &[kx::SECP384R1]),
+        limited(
+            &[tls12(cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)],
+            &[kx::SECP384R1],
+        ),
+    ];
+    for other in &lacking {
+        assert!(refused(
+            client_config(&strict, "ml-dsa-87", false),
+            server_config(other, "ml-dsa-87", false)
+        ));
+        assert!(refused(
+            client_config(other, "ml-dsa-87", false),
+            server_config(&strict, "ml-dsa-87", false)
+        ));
+    }
+
+    // A server whose certificate is anything but ML-DSA-87, and a
+    // client that authenticates with one.
+    let any = Arc::new(provider::DEFAULT_PROVIDER);
+    for dir in KEY_TYPES.iter().filter(|d| **d != "ml-dsa-87") {
+        assert!(
+            refused(
+                client_config(&strict, dir, false),
+                server_config(&any, dir, false)
+            ),
+            "{dir}"
+        );
+        let verifier = WebPkiClientVerifier::builder(roots(dir), &strict)
+            .build()
+            .unwrap();
+        let server = ServerConfig::builder(strict.clone())
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_single_cert(identity("ml-dsa-87"), key("ml-dsa-87"))
+            .unwrap();
+        let client = ClientConfig::builder(any.clone())
+            .with_root_certificates(roots("ml-dsa-87"))
+            .with_client_auth_cert(identity(dir), key(dir))
+            .unwrap();
+        assert!(refused(client, server), "client {dir}");
+        // Nor will it load such a key for itself.
+        assert!(
+            ServerConfig::builder(strict.clone())
+                .with_no_client_auth()
+                .with_single_cert(identity(dir), key(dir))
+                .is_err(),
+            "{dir}"
+        );
+    }
+}
+
+/// The provider held to CNSA 2.0 and 1.0 connects with each key
+/// either profile allows, over TLS 1.3 and, for CNSA 1.0's keys,
+/// TLS 1.2; and refuses what neither allows.
+#[test]
+fn cnsa_only() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    let strict = Arc::new(provider::CNSA_PROVIDER);
+    let tls12_only = Arc::new(CryptoProvider {
+        tls13_cipher_suites: Vec::new().into(),
+        ..provider::CNSA_PROVIDER
+    });
+    for dir in ["ml-dsa-87", "ecdsa-p384", "rsa-3072"] {
+        let server = Arc::new(server_config(&strict, dir, true));
+        let client = Arc::new(client_config(&strict, dir, true));
+        let mut pair = Pair::connect(&client, &server);
+        assert_eq!(
+            settled(&pair),
+            (
+                "MLKEM1024".into(),
+                "TLS13_AES_256_GCM_SHA384".into(),
+                HandshakeKind::Full
+            ),
+            "{dir}"
+        );
+        pair.exchange();
+        if tls13_only(dir) {
+            continue;
+        }
+        let server = Arc::new(server_config(&tls12_only, dir, true));
+        let client = Arc::new(client_config(&tls12_only, dir, true));
+        let mut pair = Pair::connect(&client, &server);
+        let (group, suite, _) = settled(&pair);
+        assert_eq!(group, "secp384r1", "{dir}");
+        assert!(suite.ends_with("_WITH_AES_256_GCM_SHA384"), "{suite}");
+        pair.exchange();
+    }
+
+    // A CNSA 1.0 peer, with no ML-KEM, is reached over P-384.
+    let v1 = limited(&[tls13(cs::TLS13_AES_256_GCM_SHA384)], &[kx::SECP384R1]);
+    let pair = Pair::connect(
+        &Arc::new(client_config(&strict, "ecdsa-p384", false)),
+        &Arc::new(server_config(&v1, "ecdsa-p384", false)),
+    );
+    assert_eq!(settled(&pair).0, "secp384r1");
+
+    // Certificates neither profile allows. The 4096-bit chain is
+    // signed with SHA-512, which CNSA 1.0 does not take.
+    let any = Arc::new(provider::DEFAULT_PROVIDER);
+    for dir in [
+        "ecdsa-p256",
+        "ecdsa-p521",
+        "ed25519",
+        "rsa-2048",
+        "rsa-4096",
+        "ml-dsa-44",
+        "ml-dsa-65",
+    ] {
+        assert!(
+            refused(
+                client_config(&strict, dir, false),
+                server_config(&any, dir, false)
+            ),
+            "{dir}"
+        );
+    }
+    // Suites and groups neither allows.
+    let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
+    for other in [
+        limited(&[tls13(cs::TLS13_AES_128_GCM_SHA256)], &[kx::SECP384R1]),
+        limited(&[aes256], &[kx::X25519MLKEM768]),
+        limited(&[aes256], &[kx::SECP384R1MLKEM1024]),
+        limited(&[aes256], &[kx::SECP521R1]),
+        limited(&[aes256], &[kx::SECP256R1]),
+        limited(&[aes256], &[kx::X25519]),
+        limited(
+            &[tls12(cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)],
+            &[kx::SECP384R1],
+        ),
+        limited(
+            &[tls12(cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)],
+            &[kx::SECP256R1],
+        ),
+    ] {
+        assert!(refused(
+            client_config(&strict, "ecdsa-p384", false),
+            server_config(&other, "ecdsa-p384", false)
+        ));
+        assert!(refused(
+            client_config(&other, "ecdsa-p384", false),
+            server_config(&strict, "ecdsa-p384", false)
+        ));
+    }
+}
+
+/// A server follows the client's order unless told to follow its
+/// own. Told to, it chooses CNSA's suite and group though the client
+/// lists them last, as both profiles require of a CNSA server.
+#[test]
+fn server_order_prefers_cnsa() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    let backwards = limited(
+        &[
+            tls13(cs::TLS13_CHACHA20_POLY1305_SHA256),
+            tls13(cs::TLS13_AES_128_GCM_SHA256),
+            tls13(cs::TLS13_AES_256_GCM_SHA384),
+        ],
+        &[kx::X25519, kx::SECP384R1, kx::MLKEM1024],
+    );
+    let client = || Arc::new(client_config(&backwards, "ecdsa-p384", false));
+    let defaults = Arc::new(provider::DEFAULT_PROVIDER);
+
+    let server = server_config(&defaults, "ecdsa-p384", false);
+    let pair = Pair::connect(&client(), &Arc::new(server));
+    assert_eq!(
+        settled(&pair),
+        (
+            "X25519".into(),
+            "TLS13_CHACHA20_POLY1305_SHA256".into(),
+            HandshakeKind::Full
+        )
+    );
+
+    let mut server = server_config(&defaults, "ecdsa-p384", false);
+    server.kx_selector = &PreferServerOrder;
+    server.cipher_suite_selector = &PreferServerOrder;
+    let mut pair = Pair::connect(&client(), &Arc::new(server));
+    assert_eq!(
+        settled(&pair),
+        (
+            "MLKEM1024".into(),
+            "TLS13_AES_256_GCM_SHA384".into(),
+            HandshakeKind::FullWithHelloRetryRequest
+        )
     );
     pair.exchange();
 }

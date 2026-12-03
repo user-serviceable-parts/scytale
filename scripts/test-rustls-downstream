@@ -12,9 +12,9 @@
 # Both know two providers by name. The patch beside this script
 # teaches them a third: for the API suite, a provider_scytale!
 # macro and a module block that runs every test file under it, and,
-# where a test encodes what a provider offers, that rustls-scytale
-# offers what aws-lc-rs does there (the X25519MLKEM768 hybrid first,
-# and P-521 signatures); for BoGo, a provider the shim can select
+# where a test encodes what a provider offers, rustls-scytale's own
+# order (AES-256-GCM, ML-KEM-1024 and CNSA's signature schemes
+# first); for BoGo, a provider the shim can select
 # and the list of tests it cannot pass and why. A patch that no
 # longer applies stops the run.
 #

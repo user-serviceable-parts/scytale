@@ -11,7 +11,7 @@
 # OpenSSL refuses the 8-byte-tag CCM_8 suites at its default
 # security level, so their runs lower it; nothing else does.
 #
-# Key exchange groups OpenSSL may lack, the post-quantum hybrids
+# Key exchange groups OpenSSL may lack, ML-KEM and its hybrids
 # before 3.5, are run where it has them and reported as skipped
 # where it does not.
 #
@@ -151,6 +151,8 @@ kx() {
     fi
 }
 
+kx MLKEM1024 MLKEM1024
 kx secp384r1MLKEM1024 SecP384r1MLKEM1024
+kx secp521r1 secp521r1
 
 echo "all suites interoperate with $(openssl version)"

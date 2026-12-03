@@ -336,12 +336,12 @@ and this is what it promises about them.
   that limit for TLS 1.3 only.
 - **Key shares.** Every share a peer sends is checked before use,
   and any failure is rustls's `InvalidKeyShare`. An X25519 exchange
-  giving the all-zero secret is refused; a P-256 or P-384 share must
-  be an uncompressed point of exactly the right length and on the
-  curve; an ML-KEM encapsulation key must be canonically encoded and
+  giving the all-zero secret is refused; a P-256, P-384 or P-521
+  share must be an uncompressed point of exactly the right length
+  and on the curve; an ML-KEM encapsulation key must be canonically encoded and
   a ciphertext exactly the right length. Shared secrets are wiped
   once rustls has its copy.
-- **Session tickets.** Sealed with ChaCha20-Poly1305 under a key
+- **Session tickets.** Sealed with AES-256-GCM under a key
   rotated every six hours, with a random nonce and the key's name as
   the associated data. Opening one cannot panic on any input: a
   ticket longer than any issued is refused before it is read, the
