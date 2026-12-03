@@ -11,7 +11,7 @@ index ed6312a..edaa7ca 100644
  webpki = { workspace = true }
  
 diff --git a/bogo/config.json.in b/bogo/config.json.in
-index 704fa94..921ebc9 100644
+index 704fa94..b686445 100644
 --- a/bogo/config.json.in
 +++ b/bogo/config.json.in
 @@ -139,7 +139,7 @@
@@ -23,7 +23,7 @@ index 704fa94..921ebc9 100644
      "MLKEMKeyShareIncludedSecond-MLKEM1024": "we only include a share for the first configured group",
      "MLKEMKeyShareIncludedThird-MLKEM1024": "we only include a share for the first configured group",
      "MultiplePQGroups-MLKEM1024": "we only include a share for the first configured group",
-@@ -147,10 +147,13 @@
+@@ -147,10 +147,14 @@
  #else
      "*MLKEM*": "not implemented",
  #endif
@@ -34,6 +34,7 @@ index 704fa94..921ebc9 100644
  #endif
 +#if defined(SCYTALE)
 +    "*-VerifyDefault-ML-DSA-*-TLS13": "rustls-scytale accepts ML-DSA by default",
++    "UnnecessaryHelloRetryRequest-TLS13": "rustls-scytale's first hello has no X25519 share, so this retry is a necessary one",
 +#endif
  
  #ifdef RING
@@ -90,10 +91,28 @@ index d2abe22..bc73b0d 100644
              ));
  
 diff --git a/bogo/src/main.rs b/bogo/src/main.rs
-index b397d92..b9f27ed 100644
+index b397d92..bbe8235 100644
 --- a/bogo/src/main.rs
 +++ b/bogo/src/main.rs
-@@ -635,6 +635,7 @@ enum SelectedProvider {
+@@ -364,7 +364,16 @@ fn exec(
+             && !sess.is_handshaking()
+             && count == 0
+         {
+-            assert_eq!(sess.handshake_kind().unwrap(), HandshakeKind::Full);
++            // rustls-scytale's first shares are post-quantum, so a
++            // server that wants a curve asks for it.
++            let retried = matches!(opts.selected_provider, SelectedProvider::Scytale)
++                && opts.side == Side::Client
++                && sess.protocol_version() == Some(ProtocolVersion::TLSv1_3);
++            let kind = match retried {
++                true => HandshakeKind::FullWithHelloRetryRequest,
++                false => HandshakeKind::Full,
++            };
++            assert_eq!(sess.handshake_kind().unwrap(), kind);
+             assert_eq!(
+                 sess.negotiated_key_exchange_group()
+                     .expect("no kx with -on-initial-expect-curve-id")
+@@ -635,6 +644,7 @@ enum SelectedProvider {
      #[cfg_attr(not(feature = "fips"), allow(dead_code))]
      AwsLcRsFips,
      Ring,
@@ -101,7 +120,7 @@ index b397d92..b9f27ed 100644
  }
  
  impl SelectedProvider {
-@@ -655,15 +656,37 @@ impl SelectedProvider {
+@@ -655,15 +665,37 @@ impl SelectedProvider {
              }
  
              Self::Ring => rustls_ring::DEFAULT_PROVIDER,
@@ -141,7 +160,7 @@ index b397d92..b9f27ed 100644
  
  // aws-lc-rs signature algorithms, with ML-DSA disabled
 diff --git a/bogo/src/opts.rs b/bogo/src/opts.rs
-index 7531198..faea8cf 100644
+index 7531198..5222aa8 100644
 --- a/bogo/src/opts.rs
 +++ b/bogo/src/opts.rs
 @@ -102,6 +102,7 @@ impl Options {
@@ -164,6 +183,21 @@ index 7531198..faea8cf 100644
          }
  
          if let Some(groups) = &self.groups {
+@@ -253,6 +257,14 @@ impl Options {
+                 .kx_groups
+                 .to_mut()
+                 .retain(|kxg| groups.contains(&kxg.name()));
++            // -curves is in order of preference, and rustls-scytale's
++            // own order is not the runner's: P-384 before X25519.
++            if matches!(self.selected_provider, SelectedProvider::Scytale) {
++                provider
++                    .kx_groups
++                    .to_mut()
++                    .sort_by_key(|kxg| groups.iter().position(|g| *g == kxg.name()));
++            }
+         }
+ 
+         match (self.tls12_supported(), self.tls13_supported()) {
 diff --git a/rustls-bench/Cargo.toml b/rustls-bench/Cargo.toml
 index f21627e..d84b612 100644
 --- a/rustls-bench/Cargo.toml
