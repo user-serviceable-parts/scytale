@@ -26,13 +26,67 @@ impl KeyProvider for Keys {
         &self,
         der: PrivateKeyDer<'static>,
     ) -> Result<Box<dyn SigningKey>, Error> {
-        let key = match &der {
-            PrivateKeyDer::Pkcs1(der) => rsa(der.secret_pkcs1_der())?,
-            PrivateKeyDer::Sec1(der) => sec1(der.secret_sec1_der())?,
-            PrivateKeyDer::Pkcs8(der) => pkcs8(der.secret_pkcs8_der())?,
-            _ => return Err(refused("a key form", "not one rustls defines")),
+        Ok(Box::new(load(&der)?))
+    }
+}
+
+/// The key loader of the provider held to CNSA 2.0: an ML-DSA-87 key
+/// and no other, so that a server given the wrong key fails when it
+/// starts and not when a peer first asks it to sign.
+#[derive(Debug)]
+pub(crate) struct Cnsa2Keys;
+
+impl KeyProvider for Cnsa2Keys {
+    fn load_private_key(
+        &self,
+        der: PrivateKeyDer<'static>,
+    ) -> Result<Box<dyn SigningKey>, Error> {
+        let key = load(&der)?;
+        match key.secret {
+            Secret::MlDsa87(_) => Ok(Box::new(key)),
+            _ => Err(refused(key.algorithm(), "CNSA 2.0 signs with ML-DSA-87")),
+        }
+    }
+}
+
+/// The key loader of the provider held to CNSA 2.0 and 1.0: ML-DSA-87,
+/// ECDSA on P-384, or RSA as RFC 9151 section 5.2 has it, which then
+/// signs with SHA-384 only.
+#[derive(Debug)]
+pub(crate) struct CnsaKeys;
+
+impl KeyProvider for CnsaKeys {
+    fn load_private_key(
+        &self,
+        der: PrivateKeyDer<'static>,
+    ) -> Result<Box<dyn SigningKey>, Error> {
+        let mut key = load(&der)?;
+        let allowed = match &key.secret {
+            Secret::MlDsa87(_) | Secret::P384(_) => true,
+            Secret::Rsa(rsa) => crate::verify::rsa_is_cnsa(
+                rsa.bits(),
+                rsa.public_key().exponent_bytes(),
+            ),
+            _ => false,
         };
+        if !allowed {
+            return Err(refused(
+                key.algorithm(),
+                "CNSA signs with ML-DSA-87, ECDSA on P-384, or RSA of \
+                 3072 or 4096 bits",
+            ));
+        }
+        key.rsa_schemes = CNSA_RSA_SCHEMES;
         Ok(Box::new(key))
+    }
+}
+
+fn load(der: &PrivateKeyDer<'static>) -> Result<Key, Error> {
+    match der {
+        PrivateKeyDer::Pkcs1(der) => rsa(der.secret_pkcs1_der()),
+        PrivateKeyDer::Sec1(der) => sec1(der.secret_sec1_der()),
+        PrivateKeyDer::Pkcs8(der) => pkcs8(der.secret_pkcs8_der()),
+        _ => Err(refused("a key form", "not one rustls defines")),
     }
 }
 
@@ -139,14 +193,21 @@ fn pkcs8(der: &[u8]) -> Result<Key, Error> {
 const RSA_BITS: core::ops::RangeInclusive<usize> = 2048..=8192;
 
 /// The RSA schemes, in the order a key prefers them: PSS before
-/// PKCS#1 v1.5, longer hashes first.
+/// PKCS#1 v1.5, and SHA-384 first in each, the hash CNSA 1.0 names
+/// (RFC 9151 section 5.2), then the longer of the others.
 static RSA_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::RSA_PSS_SHA512,
     SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
     SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA512,
     SignatureScheme::RSA_PKCS1_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA512,
     SignatureScheme::RSA_PKCS1_SHA256,
+];
+
+/// The RSA schemes of a key held to CNSA 1.0.
+static CNSA_RSA_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA384,
 ];
 
 /// A loaded key: the secret, shared with each signer it hands out,
@@ -155,6 +216,8 @@ static RSA_SCHEMES: &[SignatureScheme] = &[
 pub(crate) struct Key {
     secret: Secret,
     spki: Vec<u8>,
+    /// The schemes an RSA key signs under, best first.
+    rsa_schemes: &'static [SignatureScheme],
 }
 
 #[derive(Clone)]
@@ -193,6 +256,7 @@ impl Key {
         Ok(Key {
             secret: Secret::Rsa(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -204,6 +268,7 @@ impl Key {
         Ok(Key {
             secret: Secret::P256(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -215,6 +280,7 @@ impl Key {
         Ok(Key {
             secret: Secret::P384(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -226,6 +292,7 @@ impl Key {
         Ok(Key {
             secret: Secret::P521(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -234,6 +301,7 @@ impl Key {
         Key {
             secret: Secret::Ed25519(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         }
     }
 
@@ -245,6 +313,7 @@ impl Key {
         Ok(Key {
             secret: Secret::MlDsa44(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -256,6 +325,7 @@ impl Key {
         Ok(Key {
             secret: Secret::MlDsa65(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
@@ -267,13 +337,14 @@ impl Key {
         Ok(Key {
             secret: Secret::MlDsa87(Arc::new(key)),
             spki,
+            rsa_schemes: RSA_SCHEMES,
         })
     }
 
     /// The schemes this key can sign under, best first.
     fn schemes(&self) -> &'static [SignatureScheme] {
         match self.secret {
-            Secret::Rsa(_) => RSA_SCHEMES,
+            Secret::Rsa(_) => self.rsa_schemes,
             Secret::P256(_) => &[SignatureScheme::ECDSA_NISTP256_SHA256],
             Secret::P384(_) => &[SignatureScheme::ECDSA_NISTP384_SHA384],
             Secret::P521(_) => &[SignatureScheme::ECDSA_NISTP521_SHA512],
@@ -456,11 +527,19 @@ mod tests {
         include_bytes!("../tests/data/ecdsa-p256/end.pkcs8.der");
 
     #[test]
-    fn rsa_prefers_pss_and_longer_hashes() {
+    fn rsa_prefers_pss_and_sha384() {
         let key = Keys.load_private_key(pkcs8(RSA_2048)).unwrap();
         let all = RSA_SCHEMES;
         assert_eq!(
             key.choose_scheme(all).unwrap().scheme(),
+            SignatureScheme::RSA_PSS_SHA384
+        );
+        let others = [
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA512,
+        ];
+        assert_eq!(
+            key.choose_scheme(&others).unwrap().scheme(),
             SignatureScheme::RSA_PSS_SHA512
         );
         let pkcs1 = [SignatureScheme::RSA_PKCS1_SHA256];
@@ -586,5 +665,79 @@ mod tests {
         assert!(Keys.load_private_key(pkcs8(&[0x30, 0x00])).is_err());
         let junk = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(vec![1, 2]));
         assert!(Keys.load_private_key(junk).is_err());
+    }
+
+    /// Each strict loader takes the keys its profile signs with and
+    /// refuses the rest, which the ordinary loader takes.
+    #[test]
+    fn cnsa_loaders_refuse_other_keys() {
+        macro_rules! key {
+            ($name:literal) => {
+                &include_bytes!(concat!(
+                    "../tests/data/",
+                    $name,
+                    "/end.pkcs8.der"
+                ))[..]
+            };
+        }
+        for (name, der, cnsa, cnsa2) in [
+            ("ml-dsa-87", key!("ml-dsa-87"), true, true),
+            ("ecdsa-p384", key!("ecdsa-p384"), true, false),
+            ("rsa-3072", key!("rsa-3072"), true, false),
+            ("rsa-4096", key!("rsa-4096"), true, false),
+            ("rsa-2048", key!("rsa-2048"), false, false),
+            ("ecdsa-p256", key!("ecdsa-p256"), false, false),
+            ("ecdsa-p521", key!("ecdsa-p521"), false, false),
+            ("ed25519", key!("ed25519"), false, false),
+            ("ml-dsa-65", key!("ml-dsa-65"), false, false),
+            ("ml-dsa-44", key!("ml-dsa-44"), false, false),
+        ] {
+            assert!(Keys.load_private_key(pkcs8(der)).is_ok(), "{name}");
+            assert_eq!(
+                CnsaKeys.load_private_key(pkcs8(der)).is_ok(),
+                cnsa,
+                "{name}"
+            );
+            assert_eq!(
+                Cnsa2Keys.load_private_key(pkcs8(der)).is_ok(),
+                cnsa2,
+                "{name}"
+            );
+        }
+        // The bare forms are held to the same rule.
+        let pkcs1 = |der: &[u8]| {
+            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der.to_vec()))
+        };
+        let small = include_bytes!("../tests/data/rsa-2048/end.pkcs1.der");
+        let large = include_bytes!("../tests/data/rsa-3072/end.pkcs1.der");
+        assert!(CnsaKeys.load_private_key(pkcs1(small)).is_err());
+        assert!(CnsaKeys.load_private_key(pkcs1(large)).is_ok());
+        assert!(Cnsa2Keys.load_private_key(pkcs1(large)).is_err());
+    }
+
+    /// An RSA key held to CNSA signs with SHA-384 or not at all.
+    #[test]
+    fn cnsa_rsa_signs_with_sha384_only() {
+        let der = include_bytes!("../tests/data/rsa-3072/end.pkcs8.der");
+        let key = CnsaKeys.load_private_key(pkcs8(der)).unwrap();
+        assert_eq!(
+            key.choose_scheme(RSA_SCHEMES).unwrap().scheme(),
+            SignatureScheme::RSA_PSS_SHA384
+        );
+        let pkcs1 = [
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::RSA_PKCS1_SHA384,
+        ];
+        assert_eq!(
+            key.choose_scheme(&pkcs1).unwrap().scheme(),
+            SignatureScheme::RSA_PKCS1_SHA384
+        );
+        let others = [
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::RSA_PKCS1_SHA256,
+        ];
+        assert!(key.choose_scheme(&others).is_none());
     }
 }

@@ -11,7 +11,7 @@ index ed6312a..edaa7ca 100644
  webpki = { workspace = true }
  
 diff --git a/bogo/config.json.in b/bogo/config.json.in
-index 704fa94..921ebc9 100644
+index 704fa94..b686445 100644
 --- a/bogo/config.json.in
 +++ b/bogo/config.json.in
 @@ -139,7 +139,7 @@
@@ -23,7 +23,7 @@ index 704fa94..921ebc9 100644
      "MLKEMKeyShareIncludedSecond-MLKEM1024": "we only include a share for the first configured group",
      "MLKEMKeyShareIncludedThird-MLKEM1024": "we only include a share for the first configured group",
      "MultiplePQGroups-MLKEM1024": "we only include a share for the first configured group",
-@@ -147,10 +147,13 @@
+@@ -147,10 +147,14 @@
  #else
      "*MLKEM*": "not implemented",
  #endif
@@ -34,6 +34,7 @@ index 704fa94..921ebc9 100644
  #endif
 +#if defined(SCYTALE)
 +    "*-VerifyDefault-ML-DSA-*-TLS13": "rustls-scytale accepts ML-DSA by default",
++    "UnnecessaryHelloRetryRequest-TLS13": "rustls-scytale's first hello has no X25519 share, so this retry is a necessary one",
 +#endif
  
  #ifdef RING
@@ -90,10 +91,28 @@ index d2abe22..bc73b0d 100644
              ));
  
 diff --git a/bogo/src/main.rs b/bogo/src/main.rs
-index b397d92..b9f27ed 100644
+index b397d92..bbe8235 100644
 --- a/bogo/src/main.rs
 +++ b/bogo/src/main.rs
-@@ -635,6 +635,7 @@ enum SelectedProvider {
+@@ -364,7 +364,16 @@ fn exec(
+             && !sess.is_handshaking()
+             && count == 0
+         {
+-            assert_eq!(sess.handshake_kind().unwrap(), HandshakeKind::Full);
++            // rustls-scytale's first shares are post-quantum, so a
++            // server that wants a curve asks for it.
++            let retried = matches!(opts.selected_provider, SelectedProvider::Scytale)
++                && opts.side == Side::Client
++                && sess.protocol_version() == Some(ProtocolVersion::TLSv1_3);
++            let kind = match retried {
++                true => HandshakeKind::FullWithHelloRetryRequest,
++                false => HandshakeKind::Full,
++            };
++            assert_eq!(sess.handshake_kind().unwrap(), kind);
+             assert_eq!(
+                 sess.negotiated_key_exchange_group()
+                     .expect("no kx with -on-initial-expect-curve-id")
+@@ -635,6 +644,7 @@ enum SelectedProvider {
      #[cfg_attr(not(feature = "fips"), allow(dead_code))]
      AwsLcRsFips,
      Ring,
@@ -101,7 +120,7 @@ index b397d92..b9f27ed 100644
  }
  
  impl SelectedProvider {
-@@ -655,15 +656,37 @@ impl SelectedProvider {
+@@ -655,15 +665,37 @@ impl SelectedProvider {
              }
  
              Self::Ring => rustls_ring::DEFAULT_PROVIDER,
@@ -141,7 +160,7 @@ index b397d92..b9f27ed 100644
  
  // aws-lc-rs signature algorithms, with ML-DSA disabled
 diff --git a/bogo/src/opts.rs b/bogo/src/opts.rs
-index 7531198..faea8cf 100644
+index 7531198..5222aa8 100644
 --- a/bogo/src/opts.rs
 +++ b/bogo/src/opts.rs
 @@ -102,6 +102,7 @@ impl Options {
@@ -164,6 +183,21 @@ index 7531198..faea8cf 100644
          }
  
          if let Some(groups) = &self.groups {
+@@ -253,6 +257,14 @@ impl Options {
+                 .kx_groups
+                 .to_mut()
+                 .retain(|kxg| groups.contains(&kxg.name()));
++            // -curves is in order of preference, and rustls-scytale's
++            // own order is not the runner's: P-384 before X25519.
++            if matches!(self.selected_provider, SelectedProvider::Scytale) {
++                provider
++                    .kx_groups
++                    .to_mut()
++                    .sort_by_key(|kxg| groups.iter().position(|g| *g == kxg.name()));
++            }
+         }
+ 
+         match (self.tls12_supported(), self.tls13_supported()) {
 diff --git a/rustls-bench/Cargo.toml b/rustls-bench/Cargo.toml
 index f21627e..d84b612 100644
 --- a/rustls-bench/Cargo.toml
@@ -430,7 +464,7 @@ index 3b8aa8a..03f297f 100644
 +    mod tests;
 +}
 diff --git a/rustls-test/tests/api/api.rs b/rustls-test/tests/api/api.rs
-index 052c427..e335abe 100644
+index 052c427..87cb2ad 100644
 --- a/rustls-test/tests/api/api.rs
 +++ b/rustls-test/tests/api/api.rs
 @@ -28,7 +28,11 @@ use rustls::{
@@ -456,17 +490,53 @@ index 052c427..e335abe 100644
  
  #[test]
  fn alpn() {
-@@ -1295,7 +1301,8 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
+@@ -1081,7 +1087,7 @@ fn test_tls13_exporter_maximum_output_length() {
+ 
+     assert_eq!(
+         client.negotiated_cipher_suite(),
+-        Some(find_suite(CipherSuite::TLS13_AES_128_GCM_SHA256))
++        Some(find_suite(default_tls13_suite()))
+     );
+ 
+     let client_exporter = client.exporter().unwrap();
+@@ -1204,7 +1210,7 @@ fn negotiated_ciphersuite_default() {
+         do_suite_and_kx_test(
+             make_client_config(*kt, &provider),
+             make_server_config(*kt, &provider),
+-            find_suite(CipherSuite::TLS13_AES_128_GCM_SHA256),
++            find_suite(default_tls13_suite()),
+             expected_kx_for_version(ProtocolVersion::TLSv1_3),
+             ProtocolVersion::TLSv1_3,
+         );
+@@ -1294,8 +1300,26 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
+     }
  }
  
++/// The first TLS 1.3 suite of the default provider: rustls-scytale
++/// puts CNSA's first.
++fn default_tls13_suite() -> CipherSuite {
++    match provider_is_scytale() {
++        true => CipherSuite::TLS13_AES_256_GCM_SHA384,
++        false => CipherSuite::TLS13_AES_128_GCM_SHA256,
++    }
++}
++
  fn expected_kx_for_version(version: ProtocolVersion) -> NamedGroup {
 -    match (version, provider_is_aws_lc_rs(), provider_is_fips()) {
-+    let hybrid_first = provider_is_aws_lc_rs() || provider_is_scytale();
++    // rustls-scytale puts CNSA's groups first: ML-KEM-1024, and
++    // P-384 where there is no post-quantum group.
++    if provider_is_scytale() {
++        return match version {
++            ProtocolVersion::TLSv1_3 => NamedGroup::MLKEM1024,
++            _ => NamedGroup::secp384r1,
++        };
++    }
++    let hybrid_first = provider_is_aws_lc_rs();
 +    match (version, hybrid_first, provider_is_fips()) {
          (ProtocolVersion::TLSv1_3, true, _) => NamedGroup::X25519MLKEM768,
          (_, _, true) => NamedGroup::secp256r1,
          (_, _, _) => NamedGroup::X25519,
-@@ -1378,7 +1385,7 @@ fn test_no_warning_logging_during_successful_sessions() {
+@@ -1378,7 +1402,7 @@ fn test_no_warning_logging_during_successful_sessions() {
      }
  }
  
@@ -475,8 +545,66 @@ index 052c427..e335abe 100644
  #[test]
  fn test_explicit_provider_selection() {
      let client_config =
+@@ -1875,8 +1899,14 @@ fn tls13_packed_handshake() {
+ 
+     // regression test for https://github.com/rustls/rustls/issues/2040
+     // (did not affect the buffered api)
++    // rustls-scytale's first shares are post-quantum, and the
++    // transcript answers an X25519 one.
++    let mut base = provider::DEFAULT_PROVIDER;
++    if provider_is_scytale() {
++        base.kx_groups = vec![provider::kx_group::X25519].into();
++    }
+     let client_config = Arc::new(
+-        ClientConfig::builder(unsafe_plaintext_crypto_provider(provider::DEFAULT_PROVIDER))
++        ClientConfig::builder(unsafe_plaintext_crypto_provider(base))
+             .dangerous()
+             // the recorded server flight staples an OCSP response
+             .with_custom_certificate_verifier(Arc::new(
+diff --git a/rustls-test/tests/api/io.rs b/rustls-test/tests/api/io.rs
+index 66072c2..81d7cf2 100644
+--- a/rustls-test/tests/api/io.rs
++++ b/rustls-test/tests/api/io.rs
+@@ -1725,9 +1725,17 @@ fn client_handshake_flights() {
+         .write(b"0123456789".into(), &mut buf.client_output)
+         .unwrap();
+ 
+-    // CCS, finished, then two application data records
+-    assert_eq!(buf.client_output.len(), 138);
+-    assert_eq!(record_lengths(&buf.client_output), vec![6, 58, 42, 32]);
++    // CCS, finished, then two application data records. rustls-scytale
++    // negotiates SHA-384, whose Finished is 16 bytes longer.
++    let finished = match super::provider_is_scytale() {
++        true => 74,
++        false => 58,
++    };
++    assert_eq!(buf.client_output.len(), 80 + finished);
++    assert_eq!(
++        record_lengths(&buf.client_output),
++        vec![6, finished, 42, 32]
++    );
+     transfer(&mut buf.client_output, &mut server_input);
+     let mut received = Vec::new();
+     server
+diff --git a/rustls-test/tests/api/kernel.rs b/rustls-test/tests/api/kernel.rs
+index ef58449..690cb8e 100644
+--- a/rustls-test/tests/api/kernel.rs
++++ b/rustls-test/tests/api/kernel.rs
+@@ -214,6 +214,12 @@ impl Secrets {
+                 key: key.as_ref().to_vec(),
+                 iv: iv.as_ref().to_vec(),
+             },
++            // rustls-scytale's first suite.
++            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => Self {
++                seq,
++                key: key.as_ref().to_vec(),
++                iv: iv.as_ref().to_vec(),
++            },
+             _ => panic!("unexpected secret type"),
+         }
+     }
 diff --git a/rustls-test/tests/api/resolve.rs b/rustls-test/tests/api/resolve.rs
-index 6cf0a24..d274103 100644
+index 6cf0a24..d64cd50 100644
 --- a/rustls-test/tests/api/resolve.rs
 +++ b/rustls-test/tests/api/resolve.rs
 @@ -23,7 +23,7 @@ use rustls_test::{
@@ -488,56 +616,121 @@ index 6cf0a24..d274103 100644
  
  #[test]
  fn server_cert_resolve_with_sni() {
-@@ -208,7 +208,7 @@ fn server_cert_resolve_reduces_sigalgs_for_ecdsa_ciphersuite() {
+@@ -192,14 +192,26 @@ fn server_cert_resolve_reduces_sigalgs_for_rsa_ciphersuite() {
+     check_sigalgs_reduced_by_ciphersuite(
+         KeyType::Rsa2048,
+         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+-        vec![
+-            SignatureScheme::RSA_PSS_SHA512,
+-            SignatureScheme::RSA_PSS_SHA384,
+-            SignatureScheme::RSA_PSS_SHA256,
+-            SignatureScheme::RSA_PKCS1_SHA512,
+-            SignatureScheme::RSA_PKCS1_SHA384,
+-            SignatureScheme::RSA_PKCS1_SHA256,
+-        ],
++        if provider_is_scytale() {
++            // CNSA's hash first.
++            vec![
++                SignatureScheme::RSA_PSS_SHA384,
++                SignatureScheme::RSA_PKCS1_SHA384,
++                SignatureScheme::RSA_PSS_SHA512,
++                SignatureScheme::RSA_PSS_SHA256,
++                SignatureScheme::RSA_PKCS1_SHA512,
++                SignatureScheme::RSA_PKCS1_SHA256,
++            ]
++        } else {
++            vec![
++                SignatureScheme::RSA_PSS_SHA512,
++                SignatureScheme::RSA_PSS_SHA384,
++                SignatureScheme::RSA_PSS_SHA256,
++                SignatureScheme::RSA_PKCS1_SHA512,
++                SignatureScheme::RSA_PKCS1_SHA384,
++                SignatureScheme::RSA_PKCS1_SHA256,
++            ]
++        },
+     );
+ }
+ 
+@@ -208,7 +220,15 @@ fn server_cert_resolve_reduces_sigalgs_for_ecdsa_ciphersuite() {
      check_sigalgs_reduced_by_ciphersuite(
          KeyType::EcdsaP256,
          CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 -        if provider_is_aws_lc_rs() {
-+        if provider_is_aws_lc_rs() || provider_is_scytale() {
++        if provider_is_scytale() {
++            // Strongest first after CNSA's curve.
++            vec![
++                SignatureScheme::ECDSA_NISTP384_SHA384,
++                SignatureScheme::ECDSA_NISTP521_SHA512,
++                SignatureScheme::ECDSA_NISTP256_SHA256,
++                SignatureScheme::ED25519,
++            ]
++        } else if provider_is_aws_lc_rs() {
              vec![
                  SignatureScheme::ECDSA_NISTP384_SHA384,
                  SignatureScheme::ECDSA_NISTP256_SHA256,
-@@ -363,7 +363,7 @@ fn default_signature_schemes(version: ProtocolVersion) -> Vec<SignatureScheme> {
-         SignatureScheme::RSA_PSS_SHA256,
-     ]);
- 
--    if provider_is_aws_lc_rs() {
-+    if provider_is_aws_lc_rs() || provider_is_scytale() {
-         v.insert(2, SignatureScheme::ECDSA_NISTP521_SHA512);
-     }
- 
-@@ -381,6 +381,18 @@ fn default_signature_schemes(version: ProtocolVersion) -> Vec<SignatureScheme> {
-         ]);
-     }
- 
-+    // rustls-scytale prefers ML-DSA, which is defined for TLS 1.3 only.
-+    if provider_is_scytale() && version == ProtocolVersion::TLSv1_3 {
-+        v.splice(
-+            0..0,
-+            [
-+                SignatureScheme::ML_DSA_44,
-+                SignatureScheme::ML_DSA_65,
-+                SignatureScheme::ML_DSA_87,
-+            ],
-+        );
-+    }
-+
-     v
+@@ -352,6 +372,43 @@ fn test_client_cert_resolve(
  }
  
+ fn default_signature_schemes(version: ProtocolVersion) -> Vec<SignatureScheme> {
++    // rustls-scytale's order: CNSA 2.0, CNSA 1.0, then what else
++    // NIST approves. ML-DSA is defined for TLS 1.3 only, and PKCS#1
++    // v1.5 is left to TLS 1.2.
++    if provider_is_scytale() {
++        let tls13 = version == ProtocolVersion::TLSv1_3;
++        let mut v = vec![];
++        if tls13 {
++            v.push(SignatureScheme::ML_DSA_87);
++        }
++        v.extend_from_slice(&[
++            SignatureScheme::ECDSA_NISTP384_SHA384,
++            SignatureScheme::RSA_PSS_SHA384,
++        ]);
++        if tls13 {
++            v.extend_from_slice(&[
++                SignatureScheme::ML_DSA_65,
++                SignatureScheme::ML_DSA_44,
++            ]);
++        } else {
++            v.push(SignatureScheme::RSA_PKCS1_SHA384);
++        }
++        v.extend_from_slice(&[
++            SignatureScheme::ECDSA_NISTP521_SHA512,
++            SignatureScheme::ECDSA_NISTP256_SHA256,
++            SignatureScheme::ED25519,
++            SignatureScheme::RSA_PSS_SHA512,
++            SignatureScheme::RSA_PSS_SHA256,
++        ]);
++        if !tls13 {
++            v.extend_from_slice(&[
++                SignatureScheme::RSA_PKCS1_SHA512,
++                SignatureScheme::RSA_PKCS1_SHA256,
++            ]);
++        }
++        return v;
++    }
++
+     let mut v = vec![];
+ 
+     v.extend_from_slice(&[
 diff --git a/rustls-test/tests/api/resume.rs b/rustls-test/tests/api/resume.rs
-index 4c783bf..5e9ac01 100644
+index 4c783bf..a647d06 100644
 --- a/rustls-test/tests/api/resume.rs
 +++ b/rustls-test/tests/api/resume.rs
-@@ -206,7 +206,7 @@ fn resumption_combinations() {
+@@ -204,6 +204,14 @@ fn resumption_combinations() {
+ }
+ 
  fn expected_kx_for_version(version: ProtocolVersion) -> NamedGroup {
++    // rustls-scytale puts CNSA's groups first: ML-KEM-1024, and
++    // P-384 where there is no post-quantum group.
++    if super::provider_is_scytale() {
++        return match version {
++            ProtocolVersion::TLSv1_3 => NamedGroup::MLKEM1024,
++            _ => NamedGroup::secp384r1,
++        };
++    }
      match (
          version,
--        super::provider_is_aws_lc_rs(),
-+        super::provider_is_aws_lc_rs() || super::provider_is_scytale(),
-         super::provider_is_fips(),
-     ) {
-         (ProtocolVersion::TLSv1_3, true, _) => NamedGroup::X25519MLKEM768,
+         super::provider_is_aws_lc_rs(),
 diff --git a/rustls-test/tests/key_log_file_env.rs b/rustls-test/tests/key_log_file_env.rs
 index add9fb0..acc32b4 100644
 --- a/rustls-test/tests/key_log_file_env.rs

@@ -118,6 +118,13 @@ impl AsRef<[u8]> for Tag {
 }
 
 impl SealingKey {
+    /// For the ticketer's test of what it seals under; the ticketer
+    /// needs `std`.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn is_aes_256_gcm(&self) -> bool {
+        matches!(self.cipher, Cipher::Aes256Gcm(_))
+    }
+
     /// Encrypts `data` in place and returns the tag.
     pub(crate) fn seal(
         &self,

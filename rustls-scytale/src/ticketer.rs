@@ -36,10 +36,12 @@ impl TicketerFactory for Tickets {
     }
 }
 
-/// One ticket key, under ChaCha20-Poly1305. A ticket is
-/// `key name || nonce || ciphertext || tag`, the key name also the
-/// associated data, and the nonce random: a counter would tell anyone
-/// holding two tickets how many were issued between them.
+/// One ticket key, under AES-256-GCM: the one cipher CNSA allows, so
+/// that a server restricted to CNSA uses nothing else even where no
+/// peer can see. A ticket is `key name || nonce || ciphertext || tag`,
+/// the key name also the associated data, and the nonce random: a
+/// counter would tell anyone holding two tickets how many were issued
+/// between them.
 struct Ticketer {
     key: SealingKey,
     key_name: [u8; KEY_NAME_LEN],
@@ -54,7 +56,12 @@ impl Ticketer {
     // The rotator calls this for each new key.
     #[expect(clippy::new_ret_no_self)]
     fn new() -> Result<Box<dyn TicketProducer>, Error> {
-        let algorithm = Algorithm::ChaCha20Poly1305;
+        Ok(Box::new(Self::fresh()?))
+    }
+
+    /// A ticketer under a key and a key name newly drawn.
+    fn fresh() -> Result<Self, Error> {
+        let algorithm = Algorithm::Aes256Gcm;
         let mut key = [0u8; 32];
         let mut key_name = [0u8; KEY_NAME_LEN];
         let drawn = random::fill(&mut key).and(random::fill(&mut key_name));
@@ -62,11 +69,11 @@ impl Ticketer {
         zeroize::Zeroize::zeroize(&mut key);
         drawn.map_err(|_| Error::FailedToGetRandomBytes)?;
         let key = sealing.ok_or(Error::FailedToGetRandomBytes)?;
-        Ok(Box::new(Ticketer {
+        Ok(Ticketer {
             key,
             key_name,
             longest: AtomicUsize::new(0),
-        }))
+        })
     }
 }
 
@@ -119,6 +126,12 @@ impl TicketProducer for Ticketer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CNSA's cipher, whichever provider the server runs.
+    #[test]
+    fn sealed_under_aes_256_gcm() {
+        assert!(Ticketer::fresh().unwrap().key.is_aes_256_gcm());
+    }
 
     #[test]
     fn round_trip() {

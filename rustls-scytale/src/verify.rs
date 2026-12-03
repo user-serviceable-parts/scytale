@@ -128,6 +128,28 @@ fn rsa_pss<H: Hash>(key: &[u8], message: &[u8], sig: &[u8]) -> bool {
     rsa_key(key).is_some_and(|k| k.verify_pss::<H>(message, sig).is_ok())
 }
 
+/// What CNSA 1.0 allows of an RSA key (RFC 9151 section 5.2): a
+/// modulus of 3072 or 4096 bits and nothing between, and an odd
+/// public exponent above 2^16. Its upper bound of 2^256 is past what
+/// scytale reads, and an even exponent is no key at all.
+pub(crate) fn rsa_is_cnsa(bits: usize, exponent: [u8; 8]) -> bool {
+    matches!(bits, 3072 | 4096) && u64::from_be_bytes(exponent) > 1 << 16
+}
+
+fn rsa_cnsa_key(key: &[u8]) -> Option<rsa::PublicKey> {
+    rsa_key(key).filter(|k| rsa_is_cnsa(k.bits(), k.exponent_bytes()))
+}
+
+fn rsa_cnsa_pkcs1(key: &[u8], message: &[u8], sig: &[u8]) -> bool {
+    rsa_cnsa_key(key)
+        .is_some_and(|k| k.verify_pkcs1::<Sha384>(message, sig).is_ok())
+}
+
+fn rsa_cnsa_pss(key: &[u8], message: &[u8], sig: &[u8]) -> bool {
+    rsa_cnsa_key(key)
+        .is_some_and(|k| k.verify_pss::<Sha384>(message, sig).is_ok())
+}
+
 /// The PKCS#1 v1.5 signature identifiers with their parameters left
 /// out, which RFC 4055 section 5 says must be accepted though NULL is
 /// what should be written.
@@ -296,6 +318,30 @@ algorithm!(
     alg_id::RSA_PSS_SHA512,
     rsa_pss::<Sha512>
 );
+algorithm!(
+    /// RSA PKCS#1 v1.5 with SHA-384 under a key CNSA 1.0 allows: 3072
+    /// or 4096 bits, public exponent above 2^16.
+    RSA_PKCS1_3072_OR_4096_SHA384,
+    alg_id::RSA_ENCRYPTION,
+    alg_id::RSA_PKCS1_SHA384,
+    rsa_cnsa_pkcs1
+);
+algorithm!(
+    /// As [`RSA_PKCS1_3072_OR_4096_SHA384`], the signature's
+    /// parameters absent.
+    RSA_PKCS1_3072_OR_4096_SHA384_ABSENT_PARAMS,
+    alg_id::RSA_ENCRYPTION,
+    RSA_PKCS1_SHA384_ABSENT_PARAMS,
+    rsa_cnsa_pkcs1
+);
+algorithm!(
+    /// RSA-PSS with SHA-384 on an `rsaEncryption` key CNSA 1.0
+    /// allows: 3072 or 4096 bits, public exponent above 2^16.
+    RSA_PSS_3072_OR_4096_SHA384_LEGACY_KEY,
+    alg_id::RSA_ENCRYPTION,
+    alg_id::RSA_PSS_SHA384,
+    rsa_cnsa_pss
+);
 
 algorithm!(
     /// ML-DSA-44.
@@ -350,37 +396,45 @@ pub static ALL_VERIFICATION_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
 /// TLS 1.3 ties an ECDSA scheme to its curve and checks the first
 /// entry only; TLS 1.2 does not, and tries each.
 ///
-/// ML-DSA comes first, so a peer that holds an ML-DSA certificate
-/// beside a classical one is asked for the post-quantum one; a peer
-/// with one certificate signs with it whatever the order. ML-DSA is
-/// defined for TLS 1.3 only, and rustls leaves it out of TLS 1.2.
+/// The order is CNSA 2.0's one scheme, ML-DSA-87
+/// (draft-becker-cnsa2-tls-profile section 8.1); then CNSA 1.0's
+/// (RFC 9151): ECDSA on P-384 and RSA with SHA-384; then the rest,
+/// strongest first, all of them NIST's. A peer that holds several
+/// certificates is so asked for the strongest; a peer with one signs
+/// with it whatever the order. The list cannot say how long an RSA
+/// key must be: [`CNSA_SIG_ALGS`] does. ML-DSA is defined for TLS 1.3
+/// only, and rustls leaves it out of TLS 1.2.
 pub static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms =
     match WebPkiSupportedAlgorithms::new(
         ALL_VERIFICATION_ALGS,
         &[
-            (SignatureScheme::ML_DSA_44, &[ML_DSA_44]),
-            (SignatureScheme::ML_DSA_65, &[ML_DSA_65]),
             (SignatureScheme::ML_DSA_87, &[ML_DSA_87]),
             (
                 SignatureScheme::ECDSA_NISTP384_SHA384,
                 &[ECDSA_P384_SHA384, ECDSA_P256_SHA384, ECDSA_P521_SHA384],
             ),
             (
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                &[ECDSA_P256_SHA256, ECDSA_P384_SHA256, ECDSA_P521_SHA256],
+                SignatureScheme::RSA_PSS_SHA384,
+                &[RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
             ),
+            (
+                SignatureScheme::RSA_PKCS1_SHA384,
+                &[RSA_PKCS1_2048_8192_SHA384],
+            ),
+            (SignatureScheme::ML_DSA_65, &[ML_DSA_65]),
+            (SignatureScheme::ML_DSA_44, &[ML_DSA_44]),
             (
                 SignatureScheme::ECDSA_NISTP521_SHA512,
                 &[ECDSA_P521_SHA512, ECDSA_P384_SHA512, ECDSA_P256_SHA512],
+            ),
+            (
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                &[ECDSA_P256_SHA256, ECDSA_P384_SHA256, ECDSA_P521_SHA256],
             ),
             (SignatureScheme::ED25519, &[ED25519]),
             (
                 SignatureScheme::RSA_PSS_SHA512,
                 &[RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
-            ),
-            (
-                SignatureScheme::RSA_PSS_SHA384,
-                &[RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
             ),
             (
                 SignatureScheme::RSA_PSS_SHA256,
@@ -391,10 +445,6 @@ pub static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms =
                 &[RSA_PKCS1_2048_8192_SHA512],
             ),
             (
-                SignatureScheme::RSA_PKCS1_SHA384,
-                &[RSA_PKCS1_2048_8192_SHA384],
-            ),
-            (
                 SignatureScheme::RSA_PKCS1_SHA256,
                 &[RSA_PKCS1_2048_8192_SHA256],
             ),
@@ -403,6 +453,48 @@ pub static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms =
         Ok(algorithms) => algorithms,
         // Checked when the crate is built: the lists above are
         // constants and are not empty.
+        Err(_) => panic!("empty signature algorithm mapping"),
+    };
+
+/// What CNSA 2.0 allows, for certificate chains and the handshake
+/// alike: ML-DSA-87 and nothing else (draft-becker-cnsa2-tls-profile
+/// section 8).
+pub static CNSA2_SIG_ALGS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(
+        &[ML_DSA_87],
+        &[(SignatureScheme::ML_DSA_87, &[ML_DSA_87])],
+    ) {
+        Ok(algorithms) => algorithms,
+        Err(_) => panic!("empty signature algorithm mapping"),
+    };
+
+/// What CNSA 2.0 and CNSA 1.0 allow between them: ML-DSA-87, then
+/// RFC 9151's ECDSA on P-384 with SHA-384 and RSA with SHA-384, the
+/// RSA key 3072 or 4096 bits. PKCS#1 v1.5 is for certificates and
+/// for TLS 1.2; rustls keeps it out of a TLS 1.3 handshake.
+pub static CNSA_SIG_ALGS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(
+        &[
+            ML_DSA_87,
+            ECDSA_P384_SHA384,
+            RSA_PSS_3072_OR_4096_SHA384_LEGACY_KEY,
+            RSA_PKCS1_3072_OR_4096_SHA384,
+            RSA_PKCS1_3072_OR_4096_SHA384_ABSENT_PARAMS,
+        ],
+        &[
+            (SignatureScheme::ML_DSA_87, &[ML_DSA_87]),
+            (SignatureScheme::ECDSA_NISTP384_SHA384, &[ECDSA_P384_SHA384]),
+            (
+                SignatureScheme::RSA_PSS_SHA384,
+                &[RSA_PSS_3072_OR_4096_SHA384_LEGACY_KEY],
+            ),
+            (
+                SignatureScheme::RSA_PKCS1_SHA384,
+                &[RSA_PKCS1_3072_OR_4096_SHA384],
+            ),
+        ],
+    ) {
+        Ok(algorithms) => algorithms,
         Err(_) => panic!("empty signature algorithm mapping"),
     };
 
@@ -490,16 +582,28 @@ mod tests {
 
     /// Every algorithm the handshake mapping names is one a chain may
     /// use too, and the mapping offers the schemes in the documented
-    /// order.
+    /// order: CNSA 2.0, CNSA 1.0, then the rest.
     #[test]
     fn mapping_is_consistent() {
-        let schemes = SUPPORTED_SIG_ALGS.supported_schemes();
-        assert_eq!(schemes[0], SignatureScheme::ML_DSA_44);
-        assert_eq!(schemes[2], SignatureScheme::ML_DSA_87);
-        assert_eq!(schemes[3], SignatureScheme::ECDSA_NISTP384_SHA384);
-        assert_eq!(schemes[6], SignatureScheme::ED25519);
-        assert_eq!(schemes.len(), 13);
-        assert_eq!(schemes[12], SignatureScheme::RSA_PKCS1_SHA256);
+        use SignatureScheme as S;
+        assert_eq!(
+            SUPPORTED_SIG_ALGS.supported_schemes(),
+            [
+                S::ML_DSA_87,
+                S::ECDSA_NISTP384_SHA384,
+                S::RSA_PSS_SHA384,
+                S::RSA_PKCS1_SHA384,
+                S::ML_DSA_65,
+                S::ML_DSA_44,
+                S::ECDSA_NISTP521_SHA512,
+                S::ECDSA_NISTP256_SHA256,
+                S::ED25519,
+                S::RSA_PSS_SHA512,
+                S::RSA_PSS_SHA256,
+                S::RSA_PKCS1_SHA512,
+                S::RSA_PKCS1_SHA256,
+            ]
+        );
         for alg in SUPPORTED_SIG_ALGS.mapping().iter().flat_map(|m| m.1.iter())
         {
             assert!(
@@ -508,6 +612,103 @@ mod tests {
                     .any(|a| core::ptr::addr_eq(*a, *alg)),
                 "{alg:?}"
             );
+        }
+    }
+
+    /// The strict sets offer CNSA's schemes and no other, the
+    /// stricter a prefix of the other.
+    #[test]
+    fn cnsa_sets_hold_only_cnsa() {
+        use SignatureScheme as S;
+        assert_eq!(CNSA2_SIG_ALGS.supported_schemes(), [S::ML_DSA_87]);
+        assert_eq!(
+            CNSA_SIG_ALGS.supported_schemes(),
+            [
+                S::ML_DSA_87,
+                S::ECDSA_NISTP384_SHA384,
+                S::RSA_PSS_SHA384,
+                S::RSA_PKCS1_SHA384,
+            ]
+        );
+        // And lead the default list in the same order.
+        assert_eq!(
+            SUPPORTED_SIG_ALGS.supported_schemes()[..4],
+            CNSA_SIG_ALGS.supported_schemes()
+        );
+    }
+
+    /// 3072 and 4096 bits and nothing between or beside; an exponent
+    /// above 2^16.
+    #[test]
+    fn cnsa_rsa_bounds() {
+        let e = |e: u64| e.to_be_bytes();
+        assert!(rsa_is_cnsa(3072, e(65537)));
+        assert!(rsa_is_cnsa(4096, e(65537)));
+        for bits in [2048, 3071, 3073, 3584, 4095, 4097, 8192] {
+            assert!(!rsa_is_cnsa(bits, e(65537)), "{bits}");
+        }
+        for exponent in [3, 17, 65535, 65536] {
+            assert!(!rsa_is_cnsa(3072, e(exponent)), "{exponent}");
+        }
+    }
+
+    /// Certificates' own keys, each a genuine signer: the CNSA
+    /// verifiers take the 3072- and 4096-bit ones and refuse the
+    /// 2048-bit one, which the ordinary verifier takes.
+    #[test]
+    fn cnsa_rsa_verifiers_refuse_other_sizes() {
+        for (der, cnsa) in [
+            (
+                &include_bytes!("../tests/data/rsa-2048/end.pkcs8.der")[..],
+                false,
+            ),
+            (
+                &include_bytes!("../tests/data/rsa-3072/end.pkcs8.der")[..],
+                true,
+            ),
+            (
+                &include_bytes!("../tests/data/rsa-4096/end.pkcs8.der")[..],
+                true,
+            ),
+        ] {
+            let mut rng =
+                CtrDrbg::from_system(scytale::Context::default()).unwrap();
+            let key =
+                rsa::PrivateKey::try_from_der(scytale::Context::default(), der)
+                    .unwrap();
+            let mut public = [0u8; 600];
+            let n = key.public_key().pkcs1_bytes(&mut public).unwrap();
+            let public = &public[..n];
+            let pkcs1 = key.sign_pkcs1::<Sha384>(b"message").unwrap();
+            let pss = key.sign_pss::<Sha384, _>(&mut rng, b"message").unwrap();
+            for (strict, any, sig) in [
+                (
+                    RSA_PKCS1_3072_OR_4096_SHA384,
+                    RSA_PKCS1_2048_8192_SHA384,
+                    pkcs1.as_ref(),
+                ),
+                (
+                    RSA_PKCS1_3072_OR_4096_SHA384_ABSENT_PARAMS,
+                    RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+                    pkcs1.as_ref(),
+                ),
+                (
+                    RSA_PSS_3072_OR_4096_SHA384_LEGACY_KEY,
+                    RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+                    pss.as_ref(),
+                ),
+            ] {
+                assert!(any.verify_signature(public, b"message", sig).is_ok());
+                assert_eq!(
+                    strict.verify_signature(public, b"message", sig).is_ok(),
+                    cnsa,
+                    "{strict:?} at {} bits",
+                    key.bits()
+                );
+                assert!(
+                    strict.verify_signature(public, b"messagf", sig).is_err()
+                );
+            }
         }
     }
 }
