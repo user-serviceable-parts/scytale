@@ -75,6 +75,24 @@ crate::features::kernels! {
         Portable => (),
     ];
 
+    /// CFB8's kernel, which is its encryption: decryption does not
+    /// chain and goes through the cipher's own. The loop is
+    /// VEX-encoded, as CBC's are; only x86-64 has it so far.
+    pub(crate) const CFB8 for cfb8
+        tested by crate::cipher::mode::cfb8::tests::kernel = [
+        #[cfg(target_arch = "x86_64")]
+        Aesni => (x86_64: Aes, Ssse3, Avx),
+        Portable => (),
+    ];
+
+    /// CFB1's kernel, likewise.
+    pub(crate) const CFB1 for cfb1
+        tested by crate::cipher::mode::cfb1::tests::kernel = [
+        #[cfg(target_arch = "x86_64")]
+        Aesni => (x86_64: Aes, Ssse3, Avx),
+        Portable => (),
+    ];
+
     /// OFB's kernel. The loop is VEX-encoded, as CBC's are, and
     /// chains, so there is no wider form; only x86-64 has it so far.
     pub(crate) const OFB for ofb
@@ -163,7 +181,8 @@ mod tests {
     use crate::aead::{Ccm, Gcm, GcmSiv, ccm, gcm, gcm_siv, ghash};
     use crate::cipher::aes::Aes128;
     use crate::cipher::mode::{
-        Cbc, Cfb128, Ctr, Kw, Kwp, Ofb, Xts, cbc, cfb128, ctr, kw, ofb, xts,
+        Cbc, Cfb1, Cfb8, Cfb128, Ctr, Kw, Kwp, Ofb, Xts, cbc, cfb1, cfb8,
+        cfb128, ctr, kw, ofb, xts,
     };
     use crate::features::{self, Features};
 
@@ -187,6 +206,18 @@ mod tests {
             features::dispatches(
                 cfb128::KERNELS,
                 Cfb128::<Aes128>::profiles(),
+                cfb.kernel(),
+            );
+            let cfb = Cfb8::<Aes128>::new(Context::default(), &key);
+            features::dispatches(
+                cfb8::KERNELS,
+                Cfb8::<Aes128>::profiles(),
+                cfb.kernel(),
+            );
+            let cfb = Cfb1::<Aes128>::new(Context::default(), &key);
+            features::dispatches(
+                cfb1::KERNELS,
+                Cfb1::<Aes128>::profiles(),
                 cfb.kernel(),
             );
             let ofb = Ofb::<Aes128>::new(Context::default(), &key);
@@ -252,6 +283,8 @@ mod tests {
         for list in [
             cbc::KERNELS,
             cfb128::KERNELS,
+            cfb8::KERNELS,
+            cfb1::KERNELS,
             ofb::KERNELS,
             kw::KERNELS,
             ctr::KERNELS,

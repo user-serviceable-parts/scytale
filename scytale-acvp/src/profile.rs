@@ -24,7 +24,7 @@ use scytale::aead::{
 };
 use scytale::cipher::aes::{Aes128, Aes192, Aes256};
 use scytale::cipher::chacha20::ChaCha20;
-use scytale::cipher::mode::{Cbc, Cfb128, Ctr, Ofb, Xts};
+use scytale::cipher::mode::{Cbc, Cfb1, Cfb8, Cfb128, Ctr, Kw, Kwp, Ofb, Xts};
 use scytale::features::{self, Dispatcher, Feature, Features};
 use scytale::hash::sha1::Sha1;
 use scytale::hash::sha2::{
@@ -114,7 +114,11 @@ pub(crate) fn candidates() -> Vec<Features> {
         Aes256::profiles(),
         <Cbc<Aes128> as Dispatcher>::profiles(),
         <Cfb128<Aes128> as Dispatcher>::profiles(),
+        <Cfb8<Aes128> as Dispatcher>::profiles(),
+        <Cfb1<Aes128> as Dispatcher>::profiles(),
         <Ofb<Aes128> as Dispatcher>::profiles(),
+        <Kw<Aes128> as Dispatcher>::profiles(),
+        <Kwp<Aes128> as Dispatcher>::profiles(),
         <Ctr<Aes128> as Dispatcher>::profiles(),
         <Xts<Aes128> as Dispatcher>::profiles(),
         <Gcm<Aes128> as Dispatcher>::profiles(),

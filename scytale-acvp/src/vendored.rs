@@ -34,7 +34,7 @@ use std::time::Instant;
 
 use scytale::aead::{Ccm, Gcm, GcmSiv, Xpn};
 use scytale::cipher::aes::Aes128;
-use scytale::cipher::mode::{Cbc, Cfb128, Ctr, Ofb, Xts};
+use scytale::cipher::mode::{Cbc, Cfb1, Cfb8, Cfb128, Ctr, Kw, Kwp, Ofb, Xts};
 use scytale::features::{self, Dispatcher, Feature, Features};
 use scytale::hash::sha1::Sha1;
 use scytale::hash::sha2::{Sha256, Sha512};
@@ -67,6 +67,18 @@ pub fn kernels_tested(suite: &Suite) -> Result<Vec<Built>, Error> {
         }
         "ACVP-AES-CFB128" => {
             vec![("Cfb128", <Cfb128<Aes128> as Dispatcher>::profiles)]
+        }
+        "ACVP-AES-CFB8" => {
+            vec![("Cfb8", <Cfb8<Aes128> as Dispatcher>::profiles)]
+        }
+        "ACVP-AES-CFB1" => {
+            vec![("Cfb1", <Cfb1<Aes128> as Dispatcher>::profiles)]
+        }
+        "ACVP-AES-KW" => {
+            vec![("Kw", <Kw<Aes128> as Dispatcher>::profiles)]
+        }
+        "ACVP-AES-KWP" => {
+            vec![("Kwp", <Kwp<Aes128> as Dispatcher>::profiles)]
         }
         "ACVP-AES-OFB" => {
             vec![("Ofb", <Ofb<Aes128> as Dispatcher>::profiles)]
