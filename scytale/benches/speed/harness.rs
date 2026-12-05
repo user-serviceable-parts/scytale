@@ -628,6 +628,8 @@ const TYPES: &[Profiles] = &[
     <Cbc<Aes128> as Dispatcher>::profiles,
     <Cfb128<Aes128> as Dispatcher>::profiles,
     <Ofb<Aes128> as Dispatcher>::profiles,
+    <Cfb8<Aes128> as Dispatcher>::profiles,
+    <Cfb1<Aes128> as Dispatcher>::profiles,
     <Kw<Aes128> as Dispatcher>::profiles,
     <Ctr<Aes128> as Dispatcher>::profiles,
     <Ctr<Aes256> as Dispatcher>::profiles,
@@ -670,6 +672,14 @@ fn deciders(row: &str) -> &'static [Profiles] {
         "aes-128-cfb128-enc" | "aes-128-cfb128-dec" => &[
             <Aes128 as Dispatcher>::profiles,
             <Cfb128<Aes128> as Dispatcher>::profiles,
+        ],
+        "aes-128-cfb8-enc" | "aes-128-cfb8-dec" => &[
+            <Aes128 as Dispatcher>::profiles,
+            <Cfb8<Aes128> as Dispatcher>::profiles,
+        ],
+        "aes-128-cfb1-enc" | "aes-128-cfb1-dec" => &[
+            <Aes128 as Dispatcher>::profiles,
+            <Cfb1<Aes128> as Dispatcher>::profiles,
         ],
         "aes-128-ofb" => &[
             <Aes128 as Dispatcher>::profiles,
