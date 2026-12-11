@@ -66,7 +66,8 @@ use crate::cipher::mode::{ByteOrder, add_counter};
 // architecture is.
 use crate::align::At16;
 use crate::cipher::BlockCipher;
-use crate::cipher::aes::riscv64::Schedule;
+pub(crate) use crate::cipher::aes::riscv64::Schedule;
+pub(crate) use crate::cipher::aes::riscv64::zvkned::Forward;
 pub(crate) use crate::cipher::aes::riscv64::{Keys, keys};
 use crate::features::Chosen;
 use crate::kernel::Kernel;
@@ -374,6 +375,20 @@ fn counter_tail(
         }
         add_counter(counter, ByteOrder::Big, 1);
     }
+}
+
+/// Expands `key`, 16, 24 or 32 bytes, into `keys`, for a mode that
+/// derives one for every message. Says whether it did: not for a
+/// kernel that is not this file's. That the processor has the
+/// kernel's instructions is settled by whoever chose it, from its
+/// row in the mode's list.
+pub(crate) fn expand(kernel: Kernel, key: &[u8], keys: &mut Forward) -> bool {
+    let ours = kernel == Kernel::Zvkned;
+    if ours {
+        // SAFETY: the row has the vector AES instructions.
+        unsafe { keys.expand(key) };
+    }
+    ours
 }
 
 /// Counter mode over `data` with GCM-SIV's counter, which is the first

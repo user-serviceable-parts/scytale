@@ -32,7 +32,7 @@ use core::fmt;
 
 use crate::cipher::aes::{BLOCK_SIZE, KeySize, MAX_WORDS};
 use crate::features::Chosen;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// An AES cipher with an expanded key, using the ARMv8 instructions.
 ///
@@ -119,6 +119,61 @@ impl<const K: usize> super::Keyed for Aes<K> {
         Some(super::Schedule::new(&self.dec, self.rounds()))
     }
 }
+
+/// The encryption round keys alone, held by whoever asked for them.
+///
+/// For a mode that builds a key for every message and never runs the
+/// cipher backwards, which is GCM-SIV: the dispatching type has the
+/// decryption keys and room for the portable schedules too, and
+/// every message would pay to build and to wipe them.
+pub(crate) struct Forward {
+    enc: [u32; MAX_WORDS],
+    size: KeySize,
+}
+
+impl Forward {
+    /// Room for a schedule, with none in it yet, so that the keys
+    /// are made where they are kept and not copied there.
+    pub(crate) fn blank() -> Self {
+        Forward {
+            enc: [0; MAX_WORDS],
+            size: KeySize::Aes128,
+        }
+    }
+
+    /// Expands `key`, which is 16, 24 or 32 bytes.
+    ///
+    /// # Safety
+    /// Requires the AES instructions.
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn expand(&mut self, key: &[u8]) {
+        self.size = KeySize::for_key(key);
+        // SAFETY: the caller confirmed the instructions, and the key
+        // is the length its size says.
+        unsafe {
+            match self.size {
+                KeySize::Aes128 => expand128(key, &mut self.enc),
+                KeySize::Aes192 => expand192(key, &mut self.enc),
+                KeySize::Aes256 => expand256(key, &mut self.enc),
+            }
+        }
+    }
+
+    /// The view of the keys a loop takes.
+    pub(crate) fn schedule(&self) -> super::Schedule<'_> {
+        super::Schedule::new(&self.enc, self.size.rounds())
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        // As a slice, which is wiped whole; an array is wiped an
+        // element at a time.
+        self.enc[..].zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Forward {}
 
 // The key schedule, in registers. There is no key-assist instruction
 // here; `aese` against a zero key is `SubBytes` then `ShiftRows`, and
@@ -555,6 +610,12 @@ pub(crate) fn schedule_is_standard(chosen: Chosen<crate::cipher::aes::Kernel>) {
             assert_eq!(aes.dec[..4], want[4 * rounds..4 * rounds + 4]);
             assert_eq!(aes.dec[4 * rounds..4 * rounds + 4], want[..4]);
             assert_eq!(aes.dec[4 * rounds + 4..], want[4 * rounds + 4..]);
+            // The keys alone are the same keys.
+            let mut forward = Forward::blank();
+            // SAFETY: as above.
+            unsafe { forward.expand(&key) };
+            assert_eq!(forward.enc, want, "{size:?} key {i}");
+            assert_eq!(forward.schedule().rounds(), rounds);
         }
     }
     check::<16>(KeySize::Aes128);

@@ -50,15 +50,6 @@ enum Inner {
     Generic(Ghash),
 }
 
-/// The shortest field for which the powers of the subkey are worth
-/// working out. Named by the tests, and by the arm that has powers.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-///
-/// Building them is eight multiplications in the field. Measured on
-/// this machine the two arms come out level at about this length, and
-/// above it the loop written out pulls away.
-const WORTH_IT: usize = 1024;
-
 // `Inner` wipes itself: the generic arm is a `Ghash` and the native
 // one wipes its powers of the subkey, each in its own `Drop`. The
 // buffered block here is the caller's data and goes too.
@@ -74,13 +65,13 @@ impl Inner {
         ctx: Context,
         key: &[u8; BLOCK],
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
-        bytes: usize,
+        blocks: usize,
     ) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if let Some(hash) = (bytes >= WORTH_IT)
-            .then(|| features::choose(ctx, super::gcm::KERNELS))
-            .flatten()
-            .and_then(|chosen| super::gcm::x86_64::Polyval::new(key, chosen))
+        if let Some(hash) =
+            features::choose(ctx, super::gcm::KERNELS).and_then(|chosen| {
+                super::gcm::x86_64::Polyval::new(key, chosen, blocks)
+            })
         {
             return Inner::Native(hash);
         }
@@ -139,22 +130,42 @@ fn reverse_batch(src: &[u8], dst: &mut [[u8; BLOCK]; BATCH]) {
 }
 
 impl Polyval {
-    /// Starts a hash under subkey `h`, which is one block, over a
-    /// field of about `bytes` bytes.
+    /// Starts a hash under subkey `h`, which is one block, over about
+    /// `blocks` blocks in all.
     ///
-    /// The length is a hint and nothing more: it decides whether the
+    /// The count is a hint and nothing more: it decides how many
     /// powers of the subkey are worth working out, which for a key
     /// used once, as GCM-SIV uses its own, a short message cannot
     /// earn back. A wrong hint costs speed and nothing else.
-    pub(crate) fn new(ctx: Context, h: &[u8], bytes: usize) -> Self {
+    pub(crate) fn new(ctx: Context, h: &[u8], blocks: usize) -> Self {
         debug_assert_eq!(h.len(), BLOCK);
         let mut key = reverse(h);
         multiply_by_x(&mut key);
         Polyval {
-            inner: Inner::new(ctx, &key, bytes),
+            inner: Inner::new(ctx, &key, blocks),
             block: [0; BLOCK],
             used: 0,
         }
+    }
+
+    /// The whole hash of `data`, a few whole blocks, under subkey
+    /// `h`, where this processor has a multiply written out; `None`
+    /// otherwise, and the caller hashes it the long way.
+    ///
+    /// For GCM-SIV's short messages, whose key hashes this much and
+    /// is thrown away: nothing is built that would have to be wiped.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn once(
+        ctx: Context,
+        h: &[u8; BLOCK],
+        data: &[u8],
+    ) -> Option<[u8; BLOCK]> {
+        let chosen = features::choose(ctx, super::gcm::KERNELS)?;
+        let mut key = reverse(h);
+        multiply_by_x(&mut key);
+        let hashed = super::gcm::x86_64::polyval_once(&key, chosen, data);
+        key[..].zeroize();
+        hashed.map(|hashed| reverse(&hashed))
     }
 
     /// The loop written out for this processor, where there is one.
@@ -255,19 +266,39 @@ mod tests {
             want.pad();
             let want = want.finish();
 
-            let mut got = Polyval::new(Context::default(), &h, WORTH_IT);
+            let mut got = Polyval::new(Context::default(), &h, MANY);
             got.update(&data[..len]);
             got.pad();
             assert_eq!(got.finish(), want, "{len} bytes");
 
             for piece in [1, 17, 128, 512, 513] {
-                let mut got = Polyval::new(Context::default(), &h, WORTH_IT);
+                let mut got = Polyval::new(Context::default(), &h, MANY);
                 for part in data[..len].chunks(piece) {
                     got.update(part);
                 }
                 got.pad();
                 assert_eq!(got.finish(), want, "{len} bytes in {piece}");
             }
+        }
+    }
+
+    /// The hash in one call is the hash, for every run it is asked
+    /// for: none, and one block to a group and one more.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn once_is_the_same_hash() {
+        let h: [u8; BLOCK] = hex(H);
+        let data: [u8; 9 * BLOCK] =
+            core::array::from_fn(|i| (i * 13 + 7) as u8);
+        for blocks in 0..=9 {
+            let run = &data[..blocks * BLOCK];
+            let mut want = Polyval::generic(Context::default(), &h);
+            want.update(run);
+            let Some(got) = Polyval::once(Context::default(), &h, run) else {
+                // No multiply written out on this processor.
+                return;
+            };
+            assert_eq!(got, want.finish(), "{blocks} blocks");
         }
     }
 
@@ -283,13 +314,38 @@ mod tests {
         use crate::features;
         use crate::kernel::Kernel;
         {
-            let p = Polyval::new(Context::default(), &hex::<16>(H), WORTH_IT);
+            let p = Polyval::new(Context::default(), &hex::<16>(H), MANY);
             let row = features::select(Context::default(), KERNELS);
             assert_eq!(
                 matches!(p.inner, Inner::Native(_)),
                 matches!(row, Some(Kernel::Aesni | Kernel::Vaes))
             );
         };
+    }
+
+    /// A hint long enough to get everything the loop written out
+    /// can build, the wider table included where there is one.
+    const MANY: usize = 1 << 20;
+
+    /// A hint is only a hint: whatever it says, and however far the
+    /// message outruns it, the hash is the same.
+    #[test]
+    fn the_hint_does_not_change_the_hash() {
+        const MAX: usize = 40 * BLOCK + 3;
+        let h: [u8; BLOCK] = hex(H);
+        let data: [u8; MAX] = core::array::from_fn(|i| (i * 13 + 7) as u8);
+        for len in [0, 1, 16, 17, 100, 128, 129, 512, MAX] {
+            let mut want = Polyval::generic(Context::default(), &h);
+            want.update(&data[..len]);
+            want.pad();
+            let want = want.finish();
+            for hint in [0, 1, 191, 192, 255, 256, MANY] {
+                let mut got = Polyval::new(Context::default(), &h, hint);
+                got.update(&data[..len]);
+                got.pad();
+                assert_eq!(got.finish(), want, "{len} bytes, hint {hint}");
+            }
+        }
     }
 
     /// The subkey from RFC 8452's worked example, reused throughout
@@ -312,7 +368,7 @@ mod tests {
     /// what pins the byte order and the subkey conversion.
     #[test]
     fn matches_rfc8452_example() {
-        let mut p = Polyval::new(Context::default(), &hex::<16>(H), WORTH_IT);
+        let mut p = Polyval::new(Context::default(), &hex::<16>(H), MANY);
         p.update(&hex::<16>("4f4f95668c83dfb6401762bb2d01a262"));
         p.update(&hex::<16>("d1a24ddd2721d006bbe45f20d3c9f362"));
         assert_eq!(p.finish(), hex::<16>("f7a3b47b846119fae5b7866cf5e5b77e"));
@@ -322,7 +378,7 @@ mod tests {
     /// not quietly absorb a block of zeros instead.
     #[test]
     fn empty_input_hashes_to_zero() {
-        let mut p = Polyval::new(Context::default(), &hex::<16>(H), WORTH_IT);
+        let mut p = Polyval::new(Context::default(), &hex::<16>(H), MANY);
         p.pad();
         assert_eq!(p.finish(), [0; BLOCK]);
     }
@@ -336,13 +392,13 @@ mod tests {
         let data: [u8; 5 * BLOCK] = core::array::from_fn(|i| (i * 7 + 3) as u8);
 
         for len in 0..=data.len() {
-            let mut whole = Polyval::new(Context::default(), &h, WORTH_IT);
+            let mut whole = Polyval::new(Context::default(), &h, MANY);
             whole.update(&data[..len]);
             whole.pad();
             let want = whole.finish();
 
             for piece in [1, 3, 7, 16, 17, 31] {
-                let mut p = Polyval::new(Context::default(), &h, WORTH_IT);
+                let mut p = Polyval::new(Context::default(), &h, MANY);
                 for part in data[..len].chunks(piece) {
                     p.update(part);
                 }
@@ -367,7 +423,7 @@ mod tests {
         const LEN: usize = (2 * BATCH + 3) * BLOCK + 5;
         let data: [u8; LEN] = core::array::from_fn(|i| (i * 11 + 1) as u8);
 
-        let mut whole = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut whole = Polyval::new(Context::default(), &h, MANY);
         whole.update(&data);
         whole.pad();
         let want = whole.finish();
@@ -375,7 +431,7 @@ mod tests {
         // Sizes that land inside a batch, on its boundary and just
         // past it, and one that is a whole batch itself.
         for piece in [BLOCK, BATCH * BLOCK - 1, BATCH * BLOCK, 129] {
-            let mut p = Polyval::new(Context::default(), &h, WORTH_IT);
+            let mut p = Polyval::new(Context::default(), &h, MANY);
             for part in data.chunks(piece) {
                 p.update(part);
             }
@@ -393,11 +449,11 @@ mod tests {
         let mut filled = [0u8; BLOCK];
         filled[..short.len()].copy_from_slice(&short);
 
-        let mut a = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut a = Polyval::new(Context::default(), &h, MANY);
         a.update(&short);
         a.pad();
 
-        let mut b = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut b = Polyval::new(Context::default(), &h, MANY);
         b.update(&filled);
         b.pad();
 
@@ -411,11 +467,11 @@ mod tests {
         let h = hex::<16>(H);
         let data = [0x5a; BLOCK];
 
-        let mut once = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut once = Polyval::new(Context::default(), &h, MANY);
         once.update(&data);
         let want = once.finish();
 
-        let mut twice = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut twice = Polyval::new(Context::default(), &h, MANY);
         twice.update(&data);
         twice.pad();
         twice.pad();
@@ -432,14 +488,14 @@ mod tests {
         let aad = [0x11; 20];
         let text = [0x22; 37];
 
-        let mut want = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut want = Polyval::new(Context::default(), &h, MANY);
         want.update(&aad);
         want.pad();
         want.update(&text);
         want.pad();
         let want = want.finish();
 
-        let mut p = Polyval::new(Context::default(), &h, WORTH_IT);
+        let mut p = Polyval::new(Context::default(), &h, MANY);
         for part in aad.chunks(6) {
             p.update(part);
         }
