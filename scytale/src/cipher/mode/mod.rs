@@ -176,6 +176,15 @@ pub(crate) fn counter_blocks<C: BlockCipher>(
 /// the register and the oldest byte falls off.
 #[inline]
 pub(crate) fn shift_in_byte(register: &mut [u8], byte: u8) {
+    // A sixteen-byte register, which is every cipher here, shifts as
+    // one number. Moved a byte at a time it is stored and then read
+    // back at another offset, which a processor has to wait out, and
+    // that wait is on the path from one block to the next.
+    if let Ok(block) = <&mut [u8; 16]>::try_from(&mut *register) {
+        let shifted = (u128::from_be_bytes(*block) << 8) | u128::from(byte);
+        *block = shifted.to_be_bytes();
+        return;
+    }
     let last = register.len() - 1;
     register.copy_within(1.., 0);
     register[last] = byte;
@@ -188,6 +197,12 @@ pub(crate) fn shift_in_byte(register: &mut [u8], byte: u8) {
 /// towards its most significant bit.
 #[inline]
 pub(crate) fn shift_in_bit(register: &mut [u8], bit: u8) {
+    // As one number where it is sixteen bytes; see `shift_in_byte`.
+    if let Ok(block) = <&mut [u8; 16]>::try_from(&mut *register) {
+        let shifted = (u128::from_be_bytes(*block) << 1) | u128::from(bit & 1);
+        *block = shifted.to_be_bytes();
+        return;
+    }
     let mut carry = bit & 1;
     for byte in register.iter_mut().rev() {
         let next = *byte >> 7;
@@ -206,10 +221,9 @@ pub(crate) fn bit(data: &[u8], i: usize) -> u8 {
 /// Writes bit `i` of `data`; see [`bit`].
 #[inline]
 pub(crate) fn set_bit(data: &mut [u8], i: usize, value: u8) {
-    let mask = 1 << (7 - i % 8);
-    if value & 1 == 1 {
-        data[i / 8] |= mask;
-    } else {
-        data[i / 8] &= !mask;
-    }
+    // Without a branch: the bit is message, and which way a branch
+    // went is something a processor can be made to tell.
+    let shift = 7 - i % 8;
+    let byte = &mut data[i / 8];
+    *byte = (*byte & !(1 << shift)) | ((value & 1) << shift);
 }
