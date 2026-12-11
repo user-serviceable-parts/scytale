@@ -1090,6 +1090,8 @@ pub(crate) mod tests {
         the_engines_agree_on_a_long_nonce(under);
         the_start_is_the_standards(under);
         crate::aead::gcm_siv::tests::agrees(under);
+        crate::aead::gcm_siv::tests::agrees_when_long(under);
+        crate::aead::gcm_siv::tests::agrees_when_short(under);
     }
 
     /// A 96-bit nonce starts the message through whichever path the

@@ -23,7 +23,7 @@ use core::fmt;
 
 use crate::cipher::aes::{BLOCK_SIZE, KeySize, MAX_WORDS, expand_words};
 use crate::features::Chosen;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// An AES cipher with an expanded key, using the Zvkned instructions.
 ///
@@ -143,6 +143,65 @@ impl<const K: usize> super::Keyed for Aes<K> {
         Some(super::Schedule::new(&self.keys, self.rounds()))
     }
 }
+
+/// The round keys alone, held by whoever asked for them.
+///
+/// For a mode that builds a key for every message, which is GCM-SIV:
+/// the dispatching type has room for the scalar and the portable
+/// schedules too, and every message would pay to build and to wipe
+/// them.
+pub(crate) struct Forward {
+    keys: [u32; MAX_WORDS],
+    size: KeySize,
+}
+
+impl Forward {
+    /// Room for a schedule, with none in it yet, so that the keys
+    /// are made where they are kept and not copied there.
+    pub(crate) fn blank() -> Self {
+        Forward {
+            keys: [0; MAX_WORDS],
+            size: KeySize::Aes128,
+        }
+    }
+
+    /// Expands `key`, which is 16, 24 or 32 bytes.
+    ///
+    /// # Safety
+    /// Requires the vector extension and Zvkned with `VLEN >= 128`.
+    pub(crate) unsafe fn expand(&mut self, key: &[u8]) {
+        self.size = KeySize::for_key(key);
+        // SAFETY: the caller confirmed the instructions, the key is
+        // the length its size says, and the array holds `MAX_WORDS`,
+        // which is the widest schedule.
+        unsafe {
+            let (k, out) = (key.as_ptr(), self.keys.as_mut_ptr());
+            match self.size {
+                KeySize::Aes128 => expand128(k, out),
+                KeySize::Aes256 => expand256(k, out),
+                // As `Aes::new_unchecked` has it.
+                KeySize::Aes192 => {
+                    self.keys = expand_words(key, self.size, |w| sub_word(w))
+                }
+            }
+        }
+    }
+
+    /// The view of the keys a loop takes.
+    pub(crate) fn schedule(&self) -> super::Schedule<'_> {
+        super::Schedule::new(&self.keys, self.size.rounds())
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        // As a slice, which is wiped whole; an array is wiped an
+        // element at a time.
+        self.keys[..].zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Forward {}
 
 // The key schedules use the dedicated instructions:
 // `vaeskf1.vi` derives each AES-128 round key from the previous one,

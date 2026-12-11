@@ -46,7 +46,7 @@ use super::{BLOCK, Direction};
 // architecture is.
 use crate::align::{At16, At32};
 use crate::cipher::BlockCipher;
-use crate::cipher::aes::x86_64::Schedule;
+pub(crate) use crate::cipher::aes::x86_64::{Forward, Schedule};
 pub(crate) use crate::cipher::aes::x86_64::{Keys, keys};
 use crate::cipher::mode::{ByteOrder, add_counter};
 use crate::features::Chosen;
@@ -79,6 +79,18 @@ const WIDE_AGGREGATE: usize = 2 * WIDE_GROUP;
 
 /// Bytes hashed between reductions at the wider width.
 const WIDE_AGGREGATE_SPAN: usize = WIDE_AGGREGATE * BLOCK;
+
+/// The shortest message, in blocks, that a subkey of its own gets
+/// the wider table of powers for. The table is thirty-two
+/// multiplications, one after another, and below about this length
+/// the wider loops do not save what those cost.
+///
+/// Measured on an Arrow Lake P-core, a message at a time under
+/// GCM-SIV: encrypting, the wider table breaks even near 128 blocks
+/// and is ahead by 7% at 160; decrypting it is behind until about
+/// 160 and ahead by 9% at 192. One figure serves both: below it
+/// encrypting gives up a hundredth or two, and nothing more.
+const WIDE_WORTH_IT: usize = 160;
 
 /// The field polynomial's low half in GHASH's reversed bit order,
 /// where the reduction can reach it without a register to hold it.
@@ -210,25 +222,105 @@ fn prepare(h: &[u64; 2]) -> [u64; 2] {
     [(low << 1) | bit, (high << 1) | (low >> 63)]
 }
 
-/// The first [`GROUP`] powers of the subkey, each prepared, given the
-/// subkey already prepared.
+/// Writes `pair` to `slot` as a single store.
 ///
-/// Worked out once for the key rather than once for the message: the
-/// mode keeps an engine and clones it, so this is paid for at
-/// [`Gcm::new`](super::Gcm::new).
+/// What is written here is read back a register at a time by the
+/// multiplications, often straight away. Written as two words, as
+/// the compiler would, the wider load cannot be forwarded from the
+/// narrower stores and waits for both to reach the cache, a dozen
+/// cycles on the path every power and every short message's hash
+/// waits on.
+fn store(slot: &mut [u64; 2], pair: [u64; 2]) {
+    use core::arch::x86_64::{_mm_set_epi64x, _mm_storeu_si128};
+    // SAFETY: SSE2 is part of the architecture, and `slot` is the
+    // sixteen bytes written.
+    unsafe {
+        _mm_storeu_si128(
+            slot.as_mut_ptr().cast(),
+            _mm_set_epi64x(pair[1] as i64, pair[0] as i64),
+        );
+    }
+}
+
+/// Writes `block` again where it lies, as a single store.
+///
+/// For GCM-SIV's counter, which the counter loops load whole as soon
+/// as it is made; see [`store`] for what two narrower stores cost.
+/// Written out, because the compiler turns anything it can see into
+/// back into the two stores, and in place, because a block handed
+/// back by value may be copied to where it is wanted, which is a
+/// load and a store more on the path the cipher waits on.
+pub(crate) fn whole(block: &mut [u8; BLOCK]) {
+    let value = u128::from_le_bytes(*block);
+    // SAFETY: SSE2 is part of the architecture, and the store is the
+    // sixteen bytes of the block.
+    unsafe {
+        core::arch::asm!(
+            "movq xmm0, {low}",
+            "movq xmm1, {high}",
+            "punpcklqdq xmm0, xmm1",
+            "movdqu [{block}], xmm0",
+            low = in(reg) value as u64,
+            high = in(reg) (value >> 64) as u64,
+            block = in(reg) block.as_mut_ptr(),
+            out("xmm0") _,
+            out("xmm1") _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// The first `N` powers of the subkey, each prepared, lowest first,
+/// given the subkey already prepared.
+///
+/// By doubling: with the first `n` in hand, the next `n` are each of
+/// those times the `n`th, and none of those products waits on
+/// another. Made one from the last, every power waits on the whole
+/// multiplication before it, and for a subkey that hashes a single
+/// message, as GCM-SIV's does, that wait is most of what the table
+/// costs.
+///
+/// Each power is made from two that are already prepared, and comes
+/// out prepared: preparing is a division by `x`, which a product
+/// carries through from either operand, and [`multiply`] takes the
+/// other as it lies in a register, which is how a prepared one lies.
+/// So nothing is converted between one power and the next, and no
+/// power is ever held any other way.
 ///
 /// # Safety
 /// Requires `pclmulqdq` and AVX with the operating system saving
 /// its state: the body is VEX-encoded throughout, which is what
 /// [`NARROW`] asks for.
-unsafe fn powers_of(h: &[u64; 2]) -> Powers {
+unsafe fn ascending<const N: usize>(h: &[u64; 2]) -> [[u64; 2]; N] {
+    let mut powers = [[0u64; 2]; N];
+    store(&mut powers[0], *h);
+    let mut have = 1;
+    while have < N {
+        // Each product is read where an earlier one left it and
+        // written where it is kept, with no copy between: a copy is
+        // two words, which the next load could not be forwarded.
+        let (made, next) = powers.split_at_mut(have);
+        let top = &made[have - 1];
+        for (power, lower) in next.iter_mut().zip(made.iter()) {
+            // SAFETY: the caller has confirmed the instructions.
+            unsafe { multiply(power, lower, top) };
+        }
+        have *= 2;
+    }
+    powers
+}
+
+/// The table the narrower loop wants, from the first [`GROUP`]
+/// powers.
+///
+/// For GCM, worked out once for the key rather than once for the
+/// message: the mode keeps an engine and clones it, so this is paid
+/// for at [`Gcm::new`](super::Gcm::new).
+fn powers_of(ascending: &[[u64; 2]]) -> Powers {
     let mut powers = At16([[0u64; 2]; 2 * GROUP]);
-    let mut power = [1u64 << 63, 0];
-    for slot in powers.0.chunks_exact_mut(2) {
-        // SAFETY: the caller has confirmed the instructions.
-        unsafe { multiply(&mut power, h) };
-        slot[0] = prepare(&power);
-        slot[1] = folded(&slot[0]);
+    for (slot, power) in powers.0.chunks_exact_mut(2).zip(ascending) {
+        slot[0] = *power;
+        store(&mut slot[1], folded(power));
     }
     powers
 }
@@ -243,19 +335,10 @@ fn folded(power: &[u64; 2]) -> [u64; 2] {
     [both, both]
 }
 
-/// The [`WIDE_GROUP`] powers, in the order the pairs of lanes meet
+/// The table the wider loop wants, from the first
+/// [`WIDE_AGGREGATE`] powers, in the order the pairs of lanes meet
 /// them.
-///
-/// # Safety
-/// Requires `pclmulqdq` and AVX.
-unsafe fn wide_powers_of(h: &[u64; 2]) -> At32<[[u64; 2]; 2 * WIDE_AGGREGATE]> {
-    let mut ascending = [[0u64; 2]; WIDE_AGGREGATE];
-    let mut power = [1u64 << 63, 0];
-    for slot in ascending.iter_mut() {
-        // SAFETY: the caller has confirmed the instructions.
-        unsafe { multiply(&mut power, h) };
-        *slot = prepare(&power);
-    }
+fn wide_powers_of(ascending: &[[u64; 2]; WIDE_AGGREGATE]) -> WidePowers {
     // Each entry is a register of two powers followed by a register
     // of the same two folded, so one pointer walks both.
     let mut wide = At32([[0u64; 2]; 2 * WIDE_AGGREGATE]);
@@ -339,26 +422,47 @@ impl Subkey {
         Some(Self::built(h, wide))
     }
 
-    /// The narrower table alone, where either of this file's rows
-    /// was chosen: for a key derived per message, which the wider
-    /// table would cost more to build for than it saves.
-    fn narrow(h: &[u8; BLOCK], chosen: Chosen<Kernel>) -> Option<Self> {
-        match chosen.kernel() {
-            Kernel::Vaes | Kernel::Aesni => Some(Self::built(h, false)),
-            _ => None,
-        }
+    /// The tables for a key that hashes one message of about `blocks`
+    /// blocks and is then thrown away, where either of this file's
+    /// rows was chosen.
+    ///
+    /// The wider table is four times the multiplications, which the
+    /// message has to earn back, so it goes only to one long enough
+    /// to. `blocks` is a hint: too low and the message is hashed at
+    /// the narrower width, which costs speed and nothing else.
+    fn for_message(
+        h: &[u8; BLOCK],
+        chosen: Chosen<Kernel>,
+        blocks: usize,
+    ) -> Option<Self> {
+        let wide = match chosen.kernel() {
+            Kernel::Vaes => blocks >= WIDE_WORTH_IT,
+            Kernel::Aesni => false,
+            _ => return None,
+        };
+        Some(Self::built(h, wide))
     }
 
     /// The tables, once a row of this file's has been chosen.
     fn built(h: &[u8; BLOCK], wide: bool) -> Self {
         let h = prepare(&[halve(&h[..8]), halve(&h[8..])]);
-        // SAFETY: only `of` and `narrow` call this, for a row the
-        // list chose, whose features were in force: these
+        // SAFETY: only `of` and `for_message` call this, for a row
+        // the list chose, whose features were in force: these
         // instructions, and the wider ones for the wider table.
-        let powers = unsafe { powers_of(&h) };
-        // SAFETY: as above.
-        let wide = wide.then(|| unsafe { wide_powers_of(&h) });
-        Subkey { powers, wide }
+        if wide {
+            let mut all = unsafe { ascending::<WIDE_AGGREGATE>(&h) };
+            let subkey = Subkey {
+                powers: powers_of(&all),
+                wide: Some(wide_powers_of(&all)),
+            };
+            all.zeroize();
+            subkey
+        } else {
+            let mut all = unsafe { ascending::<GROUP>(&h) };
+            let powers = powers_of(&all);
+            all.zeroize();
+            Subkey { powers, wide: None }
+        }
     }
 }
 
@@ -580,7 +684,6 @@ impl Digest {
     /// eight registers twice, with one reduction.
     fn absorb_wide(&mut self, subkey: &Subkey, data: &[u8]) {
         debug_assert_eq!(data.len(), WIDE_AGGREGATE_SPAN);
-        debug_assert!(self.reverse, "no wider loop for POLYVAL");
         let Some(wide) = subkey.wide.as_ref() else {
             // Only a subkey holding the wider powers reaches this
             // loop, and `absorb` picks the loop from that. Returning
@@ -591,10 +694,15 @@ impl Digest {
         // The first register of the run meets the highest pair of
         // powers, and the table is walked backwards from there.
         let pw = wide.0.as_ptr().cast::<u8>();
+        let run = if self.reverse {
+            wide_hash_blocks
+        } else {
+            wide_kept_blocks
+        };
         // SAFETY: the instructions were confirmed at construction,
         // `data` is a whole run, and the table has sixteen entries.
         unsafe {
-            wide_hash_blocks(
+            run(
                 self.y.as_mut_ptr(),
                 pw.add(15 * 64),
                 data.as_ptr(),
@@ -637,9 +745,8 @@ impl Digest {
 /// loop to reverse it back, is what the portable construction spends
 /// most of its time on; here the reversal is simply left out.
 ///
-/// Only the narrower width: GCM-SIV derives a hash key for every
-/// message, and the wider table is four times the work to build,
-/// which a single message cannot earn back.
+/// GCM-SIV derives a hash key for every message, so what is worked
+/// out from it is fitted to the message: see [`Subkey::for_message`].
 #[derive(Clone)]
 pub(crate) struct Polyval {
     subkey: Subkey,
@@ -647,15 +754,16 @@ pub(crate) struct Polyval {
 }
 
 impl Polyval {
-    /// The hash under converted key `key`, where GCM's list chose
-    /// one of this file's rows: it borrows the narrower loop, whose
-    /// needs both rows have. `None` otherwise.
+    /// The hash under converted key `key`, for a message of about
+    /// `blocks` blocks, where GCM's list chose one of this file's
+    /// rows. `None` otherwise.
     pub(crate) fn new(
         key: &[u8; BLOCK],
         chosen: Chosen<Kernel>,
+        blocks: usize,
     ) -> Option<Self> {
         Some(Polyval {
-            subkey: Subkey::narrow(key, chosen)?,
+            subkey: Subkey::for_message(key, chosen, blocks)?,
             digest: Digest::new(false),
         })
     }
@@ -688,6 +796,34 @@ impl Polyval {
             let take = data.len().min(room);
             let (mut rest, after) = data.split_at_mut(take);
             data = after;
+
+            if let Some(wide) = self.subkey.wide.as_ref() {
+                let groups = rest.len() / WIDE_AGGREGATE_SPAN;
+                if groups > 0 {
+                    let (whole, tail) =
+                        rest.split_at_mut(groups * WIDE_AGGREGATE_SPAN);
+                    // SAFETY: as below, at the wider width, whose
+                    // instructions the wider table is built only
+                    // where the list chose.
+                    unsafe {
+                        siv_wide_decrypt_groups(
+                            schedule.keys(),
+                            schedule.rounds(),
+                            counter.as_ptr(),
+                            whole.as_mut_ptr(),
+                            groups,
+                            self.digest.y.as_mut_ptr(),
+                            wide.0.as_ptr().cast::<u8>(),
+                        );
+                    }
+                    add_counter(
+                        counter,
+                        ByteOrder::Little,
+                        (groups * WIDE_AGGREGATE) as u32,
+                    );
+                    rest = tail;
+                }
+            }
 
             let groups = rest.len() / SPAN;
             if groups > 0 {
@@ -724,6 +860,111 @@ impl Polyval {
             }
         }
     }
+}
+
+/// POLYVAL of `data`, a few whole blocks, under converted key `key`,
+/// in one call, where GCM's list chose one of this file's rows;
+/// `None` otherwise.
+///
+/// For a message short enough that nothing is worth building: a
+/// multiplication a block under the subkey alone, with no table of
+/// powers and no state to make, hand about and wipe, which for a
+/// key that hashes two or three blocks is most of what the hash
+/// would cost.
+pub(crate) fn polyval_once(
+    key: &[u8; BLOCK],
+    chosen: Chosen<Kernel>,
+    data: &[u8],
+) -> Option<[u8; BLOCK]> {
+    debug_assert_eq!(data.len() % BLOCK, 0);
+    if !matches!(chosen.kernel(), Kernel::Aesni | Kernel::Vaes) {
+        return None;
+    }
+    let h = prepare(&[halve(&key[..8]), halve(&key[8..])]);
+    // The one entry of the table a run of a single block meets.
+    let mut power = At16([[0u64; 2]; 2]);
+    store(&mut power.0[0], h);
+    store(&mut power.0[1], folded(&h));
+    let mut y = [0u64; 2];
+    for block in data.chunks_exact(BLOCK) {
+        // SAFETY: the list chose a row whose features were in
+        // force, `block` is one block, and the entry is the first
+        // power, which is the one a run of one block meets.
+        unsafe {
+            kept_blocks(
+                y.as_mut_ptr(),
+                power.0.as_ptr().cast::<u8>(),
+                block.as_ptr(),
+                1,
+            )
+        };
+    }
+    let mut out = [0u8; BLOCK];
+    out[..8].copy_from_slice(&y[0].to_be_bytes());
+    out[8..].copy_from_slice(&y[1].to_be_bytes());
+    power.0.zeroize();
+    y.zeroize();
+    Some(out)
+}
+
+/// Expands `key`, 16, 24 or 32 bytes, into `keys`, for a mode that
+/// derives one for every message. Says whether it did: not for a
+/// kernel that is not this file's. That the processor has the
+/// kernel's instructions is settled by whoever chose it, from its
+/// row in the mode's list.
+pub(crate) fn expand(kernel: Kernel, key: &[u8], keys: &mut Forward) -> bool {
+    let ours = matches!(kernel, Kernel::Aesni | Kernel::Vaes);
+    if ours {
+        // SAFETY: both rows have the AES instructions and SSSE3.
+        unsafe { keys.expand(key) };
+    }
+    ours
+}
+
+/// One block through the cipher under `schedule`, for a kernel of
+/// this file's: GCM-SIV's tag, and the keystream for the last part
+/// of a message.
+///
+/// Taken and handed back in registers. Both blocks are put together
+/// a word or a byte at a time by the caller, and a loop that loaded
+/// one whole from memory would wait for every piece to reach the
+/// cache first; on a short message that wait is paid twice, on the
+/// path everything after the tag waits on.
+pub(crate) fn encrypt_one(
+    kernel: Kernel,
+    schedule: Schedule<'_>,
+    block: [u8; BLOCK],
+) -> [u8; BLOCK] {
+    debug_assert!(matches!(kernel, Kernel::Aesni | Kernel::Vaes));
+    let (rk, rounds) = (schedule.keys(), schedule.rounds());
+    let whole = u128::from_le_bytes(block);
+    let (mut low, mut high) = (whole as u64, (whole >> 64) as u64);
+    // SAFETY: both rows have the AES instructions and AVX, and the
+    // schedule holds `rounds + 1` round keys.
+    unsafe {
+        core::arch::asm!(
+            "vmovq xmm0, {low}",
+            "vpinsrq xmm0, xmm0, {high}, 1",
+            "vpxor xmm0, xmm0, [{rk}]",
+            "lea {k}, [{rk} + 16]",
+            "2:",
+            "vaesenc xmm0, xmm0, [{k}]",
+            "add {k}, 16",
+            "cmp {k}, {last}",
+            "jne 2b",
+            "vaesenclast xmm0, xmm0, [{last}]",
+            "vmovq {low}, xmm0",
+            "vpextrq {high}, xmm0, 1",
+            rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
+            low = inout(reg) low,
+            high = inout(reg) high,
+            k = out(reg) _,
+            out("xmm0") _,
+            options(nostack, readonly),
+        );
+    }
+    (u128::from(low) | (u128::from(high) << 64)).to_le_bytes()
 }
 
 /// GCM-SIV's counter over `data`, with nothing hashed beside it: the
@@ -1686,28 +1927,26 @@ macro_rules! epilogue {
     };
 }
 
-/// Multiplies `value` by the prepared subkey `h`, in place.
+/// Multiplies `value` by the prepared subkey `h`, into `product`.
 ///
-/// One block, for the additional data and for anything else that does
-/// not come in runs.
+/// `value` and `product` are as a register holds them, least
+/// significant half first, which is not how the running hash is kept
+/// in memory but is how a prepared power is: this is for making the
+/// powers, each from two others, and never runs in a message.
 ///
 /// # Safety
 /// Requires `pclmulqdq` and AVX with the operating system saving
 /// its state: the body is VEX-encoded throughout. [`NARROW`] is
 /// the probe that says so.
-unsafe fn multiply(value: &mut [u64; 2], h: &[u64; 2]) {
+unsafe fn multiply(product: &mut [u64; 2], value: &[u64; 2], h: &[u64; 2]) {
     unsafe {
         core::arch::asm!(
-            "vmovdqu xmm15, [{y}]",
-            "vpshufd xmm15, xmm15, 0x4e",
+            "vmovdqu xmm15, [{x}]",
             "vmovdqu xmm14, [{pw}]",
-            // The value is already in register order, so it needs no
-            // reversal; the sums start from it directly. Karatsuba as
-            // in the loops, since the reduction below expects the
-            // middle sum to want its corrections. Neither operand has
-            // its halves added in advance here, so both are folded on
-            // the spot; this runs once for each power of the subkey
-            // and never in a message.
+            // Karatsuba as in the loops, since the reduction below
+            // expects the middle sum to want its corrections. Neither
+            // operand has its halves added in advance here, so both
+            // are folded on the spot.
             "vpshufd xmm13, xmm15, 0x4e",
             "vpxor xmm13, xmm13, xmm15",
             "vpshufd xmm12, xmm14, 0x4e",
@@ -1716,9 +1955,9 @@ unsafe fn multiply(value: &mut [u64; 2], h: &[u64; 2]) {
             "vpclmulqdq xmm11, xmm15, xmm14, 0x00",
             "vpclmulqdq xmm13, xmm15, xmm14, 0x11",
             reduce!(narrow),
-            "vpshufd xmm15, xmm15, 0x4e",
             "vmovdqu [{y}], xmm15",
-            y = in(reg) value.as_mut_ptr(),
+            x = in(reg) value.as_ptr(),
+            y = in(reg) product.as_mut_ptr(),
             pw = in(reg) h.as_ptr(),
             poly = sym POLYNOMIAL,
             out("xmm11") _, out("xmm12") _,
@@ -1801,6 +2040,16 @@ hash_run!(
     "vbroadcasti128",
     wide,
     reversed,
+    "vzeroupper"
+);
+hash_run!(
+    wide_kept_blocks,
+    "ymm",
+    "32",
+    "64",
+    "vbroadcasti128",
+    wide,
+    kept,
     "vzeroupper"
 );
 
@@ -2298,9 +2547,24 @@ lagging_groups!(
     narrow,
     single,
     "7",
-    // POLYVAL reads a block's bytes as they lie. The narrower width
-    // only: GCM-SIV derives a hash key for every message, so the
-    // wider table of powers cannot earn back the building.
+    // POLYVAL reads a block's bytes as they lie.
     kept,
     ""
+);
+
+lagging_groups!(
+    siv_wide_decrypt_groups,
+    SIV_WIDE_OFFSETS,
+    "ymm",
+    "32",
+    "256",
+    "64",
+    "960",
+    "1024",
+    "vbroadcasti128",
+    wide,
+    double,
+    "15",
+    kept,
+    "vzeroupper"
 );

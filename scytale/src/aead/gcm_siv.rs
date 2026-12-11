@@ -56,6 +56,12 @@ use core::fmt;
 
 use super::Aead;
 use super::gcm;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64"
+))]
+use super::gcm::native::Forward;
 use super::ghash::BLOCK;
 use super::polyval::Polyval;
 use crate::cipher::mode::{ByteOrder, counter_blocks, xor};
@@ -131,8 +137,10 @@ pub struct GcmSiv<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> {
     ctx: Context,
     cipher: C,
     key_len: usize,
-    /// How to reach the round keys of a cipher derived from this key,
-    /// where this processor has the loops that want them.
+    /// Set where this processor has loops that run over a derived
+    /// cipher's round keys and `C` is a cipher they can read. Only
+    /// that it is set is looked at: each message's keys are expanded
+    /// for it apart from `C`, and nothing is reached through this.
     ///
     /// Encrypting, the counter runs on its own: the tag covers the
     /// plaintext and the counter comes from the tag, so the hash must
@@ -236,6 +244,17 @@ impl<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> Aead for GcmSiv<C> {
         tag: &mut Self::Tag,
     ) -> Result<(), Error> {
         check(aad, data.len())?;
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        ))]
+        if let Some(full) = self.forward(nonce, |hash_key, native| {
+            native.encrypt(self.ctx, hash_key, nonce, aad, data)
+        }) {
+            *tag = full;
+            return Ok(());
+        }
         let (mut hash_key, cipher) = self.derive(nonce);
 
         // The tag covers the plaintext, so it is computed first. The
@@ -244,9 +263,8 @@ impl<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> Aead for GcmSiv<C> {
         let full = authenticate(self.ctx, &hash_key, &cipher, nonce, aad, data);
         hash_key.zeroize();
         let full = full?;
-        let mut counter = full;
-        counter[BLOCK - 1] |= 0x80;
-        self.apply(&cipher, &mut counter, data);
+        let mut counter = counter_of(&full);
+        apply(&cipher, &mut counter, data);
 
         tag.copy_from_slice(&full);
         Ok(())
@@ -260,26 +278,12 @@ impl<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> Aead for GcmSiv<C> {
         tag: &Self::Tag,
     ) -> Result<(), Error> {
         check(aad, data.len())?;
-        let (mut hash_key, cipher) = self.derive(nonce);
-
         // The counter comes from the tag, so the message can be
         // decrypted before the tag is known to be right; then the tag
         // is recomputed over the plaintext and compared.
-        let mut counter = *tag;
-        counter[BLOCK - 1] |= 0x80;
-        let full = self.decrypt_and_authenticate(
-            &hash_key,
-            &cipher,
-            nonce,
-            aad,
-            &mut counter,
-            data,
-        );
-        // This message's authentication key, derived from the nonce;
-        // wiped before the result is looked at, so that a refusal
-        // does not leave it behind.
-        hash_key.zeroize();
-        let ok = constant_time::equal(&full?, tag);
+        let mut counter = counter_of(tag);
+        let full = self.open(nonce, aad, &mut counter, data);
+        let ok = constant_time::equal(&full, tag);
         if ok {
             Ok(())
         } else {
@@ -347,111 +351,114 @@ impl<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> GcmSiv<C> {
         }
     }
 
-    /// The counter over `data`, with nothing hashed beside it.
-    fn apply(&self, cipher: &C, counter: &mut [u8; BLOCK], data: &mut [u8]) {
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "x86_64"
-        ))]
-        if let Some(schedule) = self.native.and_then(|keys| keys(cipher)) {
-            let (whole, tail) = data.as_chunks_mut::<BLOCK>();
-            gcm::native::siv_counter(
-                self.kernel,
-                schedule,
-                counter,
-                whole.as_flattened_mut(),
-            );
-            steal(cipher, counter, tail);
-            return;
+    /// A derived cipher's round keys with the loops this mode was
+    /// built to run over them.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    ))]
+    fn over<'a>(&self, schedule: gcm::native::Schedule<'a>) -> Native<'a> {
+        Native {
+            kernel: self.kernel,
+            schedule,
         }
-        apply(cipher, counter, data);
     }
 
-    /// Decrypts `data` and hashes the plaintext it produces, which
-    /// here is one pass: the counter comes from the tag that arrived,
-    /// so the cipher does not wait on the hash.
-    #[allow(clippy::too_many_arguments)]
-    fn decrypt_and_authenticate(
+    /// Decrypts `data` and gives back the tag its plaintext has, for
+    /// the caller to compare with the one that arrived.
+    fn open(
         &self,
-        hash_key: &[u8; BLOCK],
-        cipher: &C,
         nonce: &[u8; NONCE],
         aad: &[u8],
         counter: &mut [u8; BLOCK],
         data: &mut [u8],
-    ) -> Result<[u8; BLOCK], Error> {
+    ) -> [u8; BLOCK] {
         #[cfg(any(
             target_arch = "aarch64",
             target_arch = "riscv64",
             target_arch = "x86_64"
         ))]
-        if let Some(schedule) = self.native.and_then(|keys| keys(cipher)) {
-            {
-                let len = data.len();
-                let mut hash =
-                    Polyval::new(self.ctx, hash_key, aad.len() + len);
-                // The additional data comes first, as it does in the
-                // tag's definition, and is a field of its own.
-                hash.update(aad);
-                hash.pad();
-                let (whole, tail) = data.as_chunks_mut::<BLOCK>();
-                let whole = whole.as_flattened_mut();
-                // One pass where there is a loop that decrypts and
-                // hashes together, which so far is x86-64 alone.
-                #[allow(unused_mut)]
-                let mut fused = false;
-                #[cfg(target_arch = "x86_64")]
-                if let Some(native) = hash.native() {
-                    native.bulk(schedule, counter, whole);
-                    fused = true;
-                }
-                if !fused {
-                    // In turn: the counter written out, and then the
-                    // hash over what it produced.
-                    gcm::native::siv_counter(
-                        self.kernel,
-                        schedule,
-                        counter,
-                        whole,
-                    );
-                    hash.update(whole);
-                }
-                steal(cipher, counter, tail);
-                hash.update(tail);
-                hash.pad();
-                hash.update(&lengths(aad.len(), len));
-                return Ok(seal(hash.finish(), cipher, nonce));
-            }
+        if let Some(full) = self.forward(nonce, |hash_key, native| {
+            native.decrypt(self.ctx, hash_key, nonce, aad, counter, data)
+        }) {
+            return full;
         }
-        apply(cipher, counter, data);
-        authenticate(self.ctx, hash_key, cipher, nonce, aad, data)
+        let (mut hash_key, cipher) = self.derive(nonce);
+        apply(&cipher, counter, data);
+        let full = seal(digest(self.ctx, &hash_key, aad, data), &cipher, nonce);
+        // This message's authentication key, derived from the nonce.
+        hash_key.zeroize();
+        full
     }
 
-    /// Derives the hashing key and the encrypting cipher for one
-    /// nonce, as RFC 8452 section 4 does: successive counters with
-    /// the nonce, keeping the first half of each result.
-    fn derive(&self, nonce: &[u8; NONCE]) -> ([u8; BLOCK], C) {
-        let mut material = [0u8; 48];
-        let blocks = 2 + self.key_len / 8;
-        for i in 0..blocks {
-            let mut block = [0u8; BLOCK];
+    /// The key material for one nonce, as RFC 8452 section 4 has it:
+    /// successive counters with the nonce through the cipher, keeping
+    /// the first half of each result. The hashing key, and then the
+    /// key the message is encrypted under.
+    fn material(&self, nonce: &[u8; NONCE]) -> ([u8; BLOCK], C::Key) {
+        let count = 2 + self.key_len / 8;
+        // All of them in one call: none waits on another, so the
+        // cipher takes them side by side.
+        let mut blocks = [[0u8; BLOCK]; 6];
+        for (i, block) in blocks.iter_mut().enumerate() {
             block[..4].copy_from_slice(&(i as u32).to_le_bytes());
             block[4..BLOCK].copy_from_slice(nonce);
-            self.cipher.encrypt_one(&mut block);
-            material[i * 8..(i + 1) * 8].copy_from_slice(&block[..8]);
-            // Its first half is derived key material.
-            block.zeroize();
         }
+        self.cipher.encrypt(&mut blocks[..count]);
+        // The first half of each is key material: two for the hash,
+        // and the rest for the cipher.
         let mut hash_key = [0u8; BLOCK];
-        hash_key.copy_from_slice(&material[..BLOCK]);
         let mut key = C::zero_key();
-        key.as_mut()
-            .copy_from_slice(&material[BLOCK..BLOCK + self.key_len]);
+        let halves = hash_key
+            .chunks_exact_mut(8)
+            .chain(key.as_mut().chunks_exact_mut(8));
+        for (half, block) in halves.zip(&blocks) {
+            half.copy_from_slice(&block[..8]);
+        }
+        // Only the ones that went through the cipher hold any.
+        blocks[..count].as_flattened_mut().zeroize();
+        (hash_key, key)
+    }
+
+    /// The hashing key and the encrypting cipher for one nonce.
+    fn derive(&self, nonce: &[u8; NONCE]) -> ([u8; BLOCK], C) {
+        let (hash_key, mut key) = self.material(nonce);
         let cipher = C::new(self.ctx, &key);
         key.as_mut().zeroize();
-        material.zeroize();
         (hash_key, cipher)
+    }
+
+    /// Runs `run` under the hashing key and the cipher for one nonce,
+    /// the cipher as its round keys alone, where this mode runs
+    /// loops that want nothing else of it; `None`, with nothing run,
+    /// where it does not.
+    ///
+    /// The cipher's own type is several times the size to build and
+    /// to wipe, which every message would pay. The keys stay in this
+    /// frame, and `run` comes to them, for the reason
+    /// [`Forward::blank`] gives.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    ))]
+    #[inline(always)]
+    fn forward<R>(
+        &self,
+        nonce: &[u8; NONCE],
+        run: impl FnOnce(&[u8; BLOCK], Native<'_>) -> R,
+    ) -> Option<R> {
+        self.native?;
+        let (mut hash_key, mut key) = self.material(nonce);
+        let mut keys = Forward::blank();
+        let ready = gcm::native::expand(self.kernel, key.as_ref(), &mut keys);
+        key.as_mut().zeroize();
+        let out = ready.then(|| run(&hash_key, self.over(keys.schedule())));
+        // As a slice, which is wiped whole; an array is wiped an
+        // element at a time.
+        hash_key[..].zeroize();
+        out
     }
 }
 
@@ -473,14 +480,116 @@ fn authenticate<C: BlockCipher<Block = [u8; BLOCK]>>(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<[u8; BLOCK], Error> {
-    let mut hash = Polyval::new(ctx, hash_key, aad.len() + plaintext.len());
+    Ok(seal(digest(ctx, hash_key, aad, plaintext), cipher, nonce))
+}
+
+/// POLYVAL over the additional data, the message and their lengths.
+fn digest(
+    ctx: Context,
+    hash_key: &[u8; BLOCK],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> [u8; BLOCK] {
+    let (groups, rest) = plaintext.split_at(whole_groups(plaintext.len()));
+    // All of it in one run, where it is short enough to be one and
+    // there is a way to hash a run with nothing built first.
+    #[cfg(target_arch = "x86_64")]
+    if groups.is_empty() && fits(aad.len(), rest.len()) {
+        let mut last = [0u8; LAST];
+        let run = gather(&mut last, aad, rest, aad.len(), plaintext.len());
+        let sum = Polyval::once(ctx, hash_key, &last[..run]);
+        last[..run].zeroize();
+        if let Some(sum) = sum {
+            return sum;
+        }
+    }
+    let mut hash =
+        Polyval::new(ctx, hash_key, hashed(aad.len(), plaintext.len()));
+    let held = begin(&mut hash, aad, rest.len());
+    hash.update(groups);
+    end(&mut hash, held, rest, aad.len(), plaintext.len());
+    hash.finish()
+}
+
+/// How many blocks the hash takes in for these lengths: each field
+/// padded to a block, and the block of lengths.
+fn hashed(aad: usize, message: usize) -> usize {
+    aad.div_ceil(BLOCK) + message.div_ceil(BLOCK) + 1
+}
+
+/// Blocks the hash takes at once, where it has a loop that takes
+/// any: what is left of a message below this is hashed in one run
+/// with the block of lengths.
+const GROUP: usize = 8;
+
+/// How much of a message of `len` bytes is whole groups of blocks.
+fn whole_groups(len: usize) -> usize {
+    len - len % (GROUP * BLOCK)
+}
+
+/// The most the hash's last run can be: a group and a block, since
+/// the last of a message can be a block short of a group, and the
+/// lengths follow it.
+const LAST: usize = (GROUP + 1) * BLOCK;
+
+/// Whether additional data of `aad` bytes, the last `rest` bytes of
+/// a message, and the lengths, each padded, all fit one group.
+fn fits(aad: usize, rest: usize) -> bool {
+    let padded = aad.next_multiple_of(BLOCK) + rest.next_multiple_of(BLOCK);
+    padded + BLOCK <= GROUP * BLOCK
+}
+
+/// The additional data into the hash, padded, ahead of a message
+/// whose last part, less than a group, is `rest` bytes.
+///
+/// Where the padded data, that last part and the lengths all fit one
+/// group, the data waits to go in with them and nothing is hashed
+/// here: every run the hash takes ends in a reduction, and a short
+/// message is otherwise three runs of a block or two. What comes
+/// back is the data still to be hashed, for [`end`].
+fn begin<'a>(hash: &mut Polyval, aad: &'a [u8], rest: usize) -> &'a [u8] {
+    if fits(aad.len(), rest) {
+        return aad;
+    }
     hash.update(aad);
     hash.pad();
-    hash.update(plaintext);
-    hash.pad();
+    &[]
+}
 
-    hash.update(&lengths(aad.len(), plaintext.len()));
-    Ok(seal(hash.finish(), cipher, nonce))
+/// The last of the hash: whatever [`begin`] held back, the last part
+/// of the message, and the block of lengths, each field padded, as
+/// one run where they fit a group.
+fn end(
+    hash: &mut Polyval,
+    held: &[u8],
+    rest: &[u8],
+    aad: usize,
+    message: usize,
+) {
+    let mut last = [0u8; LAST];
+    let run = gather(&mut last, held, rest, aad, message);
+    hash.update(&last[..run]);
+    // It held plaintext, as far as it was filled.
+    last[..run].zeroize();
+}
+
+/// Lays out the hash's last run in `last`, which is all zeros: the
+/// additional data still to go in, the last part of the message,
+/// and the block of lengths, each padded. Gives back how long the
+/// run is.
+fn gather(
+    last: &mut [u8; LAST],
+    held: &[u8],
+    rest: &[u8],
+    aad: usize,
+    message: usize,
+) -> usize {
+    let at = held.len().next_multiple_of(BLOCK);
+    last[..held.len()].copy_from_slice(held);
+    last[at..at + rest.len()].copy_from_slice(rest);
+    let at = at + rest.len().next_multiple_of(BLOCK);
+    last[at..at + BLOCK].copy_from_slice(&lengths(aad, message));
+    at + BLOCK
 }
 
 /// The length block the hash ends with: the two lengths in bits, the
@@ -495,39 +604,171 @@ fn lengths(aad: usize, message: usize) -> [u8; BLOCK] {
 /// The tag from a finished hash: combined with the nonce and
 /// encrypted.
 fn seal<C: BlockCipher<Block = [u8; BLOCK]>>(
-    mut tag: [u8; BLOCK],
+    hashed: [u8; BLOCK],
     cipher: &C,
     nonce: &[u8; NONCE],
 ) -> [u8; BLOCK] {
-    for (byte, n) in tag.iter_mut().zip(nonce) {
-        *byte ^= n;
-    }
-    // The top bit is cleared here and set again in the counter, which
-    // keeps the tag out of the counter's own range.
-    tag[BLOCK - 1] &= 0x7f;
+    let mut tag = masked(hashed, nonce);
     cipher.encrypt_one(&mut tag);
     tag
 }
 
-/// The counter over the last part block, which no bulk loop covers.
+/// A finished hash combined with the nonce, as it goes into the
+/// cipher to become the tag.
+fn masked(tag: [u8; BLOCK], nonce: &[u8; NONCE]) -> [u8; BLOCK] {
+    let mut pad = [0u8; BLOCK];
+    pad[..NONCE].copy_from_slice(nonce);
+    // As one integer, so that the block is made in registers: made a
+    // byte at a time in memory, whatever then loads it whole waits
+    // for the last byte to get there.
+    let mixed = u128::from_le_bytes(tag) ^ u128::from_le_bytes(pad);
+    // The top bit is cleared here and set again in the counter, which
+    // keeps the tag out of the counter's own range.
+    (mixed & !TOP).to_le_bytes()
+}
+
+/// The top bit of a block's last byte, which tells a counter from
+/// what a tag is made from.
+const TOP: u128 = 0x80 << 120;
+
+/// The counter a message runs under, which is its tag with the top
+/// bit set. In registers, for the reason [`masked`] gives.
+fn counter_of(tag: &[u8; BLOCK]) -> [u8; BLOCK] {
+    (u128::from_le_bytes(*tag) | TOP).to_le_bytes()
+}
+
+/// A derived cipher as the loops written out see it: which loops, and
+/// the round keys.
 ///
-/// The construction over the cipher's own calls does its own, so this
-/// is for the loops written out.
+/// Nothing here goes through the cipher's own calls, so it need not
+/// be the cipher's own type that holds the keys.
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "x86_64"
 ))]
-fn steal<C: BlockCipher<Block = [u8; BLOCK]>>(
-    cipher: &C,
-    counter: &mut [u8; BLOCK],
-    tail: &mut [u8],
-) {
-    if !tail.is_empty() {
-        let mut keystream = *counter;
-        increment(counter);
-        cipher.encrypt_one(&mut keystream);
-        xor(tail, &keystream);
+#[derive(Clone, Copy)]
+struct Native<'a> {
+    kernel: Kernel,
+    schedule: gcm::native::Schedule<'a>,
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64"
+))]
+impl Native<'_> {
+    /// The counter over `blocks`, a whole number of them.
+    fn counter(self, counter: &mut [u8; BLOCK], blocks: &mut [u8]) {
+        gcm::native::siv_counter(self.kernel, self.schedule, counter, blocks);
+    }
+
+    /// One block through the cipher.
+    fn encrypt_one(self, block: [u8; BLOCK]) -> [u8; BLOCK] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            gcm::native::encrypt_one(self.kernel, self.schedule, block)
+        }
+        // The counter loop: a block of zeros under a counter is that
+        // counter encrypted, which is all that is asked for here.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut counter = block;
+            let mut out = [0u8; BLOCK];
+            self.counter(&mut counter, &mut out);
+            out
+        }
+    }
+
+    /// The counter over the last part block, which no loop covers.
+    fn steal(self, counter: &mut [u8; BLOCK], tail: &mut [u8]) {
+        if !tail.is_empty() {
+            let keystream = self.encrypt_one(*counter);
+            increment(counter);
+            xor(tail, &keystream);
+        }
+    }
+
+    /// The tag from a finished hash.
+    fn seal(self, hashed: [u8; BLOCK], nonce: &[u8; NONCE]) -> [u8; BLOCK] {
+        self.encrypt_one(masked(hashed, nonce))
+    }
+
+    /// Encrypts `data` and gives back its tag.
+    fn encrypt(
+        self,
+        ctx: Context,
+        hash_key: &[u8; BLOCK],
+        nonce: &[u8; NONCE],
+        aad: &[u8],
+        data: &mut [u8],
+    ) -> [u8; BLOCK] {
+        // The tag covers the plaintext and the counter comes from the
+        // tag, so the hash must finish before the cipher starts.
+        let tag = self.seal(digest(ctx, hash_key, aad, data), nonce);
+        let mut counter = counter_of(&tag);
+        // Stored whole where there is a way to. The tag has only now
+        // left the cipher, in registers, and the counter loops load
+        // the counter whole: from two halves they would wait for
+        // both to reach the cache.
+        #[cfg(target_arch = "x86_64")]
+        gcm::native::whole(&mut counter);
+        let (whole, tail) = data.as_chunks_mut::<BLOCK>();
+        self.counter(&mut counter, whole.as_flattened_mut());
+        self.steal(&mut counter, tail);
+        tag
+    }
+
+    /// Decrypts `data` and gives back the tag its plaintext has,
+    /// which here is one pass: the counter comes from the tag that
+    /// arrived, so the cipher does not wait on the hash.
+    fn decrypt(
+        self,
+        ctx: Context,
+        hash_key: &[u8; BLOCK],
+        nonce: &[u8; NONCE],
+        aad: &[u8],
+        counter: &mut [u8; BLOCK],
+        data: &mut [u8],
+    ) -> [u8; BLOCK] {
+        let len = data.len();
+        if whole_groups(len) == 0 {
+            // Nothing for a loop that hashes beside the cipher: the
+            // counter, and then the hash by itself, which has a
+            // shorter way with a message this size.
+            let (blocks, part) = data.as_chunks_mut::<BLOCK>();
+            self.counter(counter, blocks.as_flattened_mut());
+            self.steal(counter, part);
+            return self.seal(digest(ctx, hash_key, aad, data), nonce);
+        }
+        let mut hash = Polyval::new(ctx, hash_key, hashed(aad.len(), len));
+        let (whole, rest) = data.split_at_mut(whole_groups(len));
+        // The additional data comes first, as it does in the tag's
+        // definition, and is a field of its own.
+        let held = begin(&mut hash, aad, rest.len());
+        // One pass where there is a loop that decrypts and hashes
+        // together, which so far is x86-64 alone.
+        #[allow(unused_mut)]
+        let mut fused = false;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(native) = hash.native() {
+            native.bulk(self.schedule, counter, whole);
+            fused = true;
+        }
+        if !fused {
+            // In turn: the counter written out, and then the hash
+            // over what it produced.
+            self.counter(counter, whole);
+            hash.update(whole);
+        }
+        // What is left is less than a group: the counter over it, and
+        // then it goes into the hash with the lengths.
+        let (blocks, part) = rest.as_chunks_mut::<BLOCK>();
+        self.counter(counter, blocks.as_flattened_mut());
+        self.steal(counter, part);
+        end(&mut hash, held, rest, aad.len(), len);
+        self.seal(hash.finish(), nonce)
     }
 }
 
@@ -725,6 +966,55 @@ pub(crate) mod tests {
         assert_eq!(tag_c, tag_b);
     }
 
+    /// What goes into the cipher to become the tag has the nonce in
+    /// it and its top bit clear, and the counter is the tag with
+    /// that bit set: the two can never be the same block.
+    #[test]
+    fn the_tag_block_and_the_counter_differ_in_the_top_bit() {
+        let hashed: [u8; BLOCK] = core::array::from_fn(|i| 0xf0 | i as u8);
+        let nonce: [u8; NONCE] = core::array::from_fn(|i| 3 * i as u8 + 1);
+        let block = masked(hashed, &nonce);
+        for i in 0..BLOCK {
+            let n = nonce.get(i).copied().unwrap_or(0);
+            let top = if i == BLOCK - 1 { 0x80 } else { 0 };
+            assert_eq!(block[i], (hashed[i] ^ n) & !top, "byte {i}");
+        }
+        let counter = counter_of(&block);
+        assert_eq!(counter[..BLOCK - 1], block[..BLOCK - 1]);
+        assert_eq!(counter[BLOCK - 1], block[BLOCK - 1] | 0x80);
+    }
+
+    /// One block by the loops written out is the cipher's own, under
+    /// a key of each width, whatever its first bytes count up to.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    ))]
+    #[test]
+    fn one_block_by_the_loops_is_the_ciphers() {
+        fn check<C>(key: &C::Key)
+        where
+            C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>,
+        {
+            let siv = GcmSiv::<C>::new(Context::default(), key);
+            let Some(schedule) = siv.native.and_then(|keys| keys(&siv.cipher))
+            else {
+                // No loops written out on this processor.
+                return;
+            };
+            for first in [0u8, 1, 0x7f, 0xfe, 0xff] {
+                let block: [u8; BLOCK] =
+                    core::array::from_fn(|i| first.wrapping_add(i as u8 * 7));
+                let mut want = block;
+                siv.cipher.encrypt_one(&mut want);
+                assert_eq!(siv.over(schedule).encrypt_one(block), want);
+            }
+        }
+        check::<Aes128>(&Key::from([0x21u8; 16]));
+        check::<Aes256>(&Key::from([0x43u8; 32]));
+    }
+
     #[test]
     fn rejects_and_wipes() {
         let siv = siv();
@@ -787,6 +1077,91 @@ pub(crate) mod tests {
             siv.decrypt(&nonce, &aad, &mut got[..len], &tag)
                 .unwrap_or_else(|e| panic!("{len}: {e:?}"));
             assert_eq!(got[..len], message[..len], "{len}");
+        }
+    }
+
+    /// The same past the length at which a message's hash key gets
+    /// the wider table of powers, either side of that length and of
+    /// the wider loops' runs, and with additional data short enough
+    /// to be hashed with the end of the message and too long to be.
+    pub(crate) fn agrees_when_long(under: &crate::features::Under) {
+        const MAX: usize = 9 * 1024 + 7;
+        let key = Key::from([0x21u8; 16]);
+        let nonce = [0x37u8; NONCE];
+        let aad = [0x5au8; 200];
+        let message: [u8; MAX] = core::array::from_fn(|i| (i * 9 + 4) as u8);
+
+        let generic = { GcmSiv::<Aes128>::new(Context::portable(), &key) };
+        let siv = GcmSiv::<Aes128>::new(under.ctx(), &key);
+        for len in [
+            0, 15, 16, 111, 112, 113, 127, 128, 129, 2351, 2528, 2529, 2544,
+            2545, 2560, 3900, 4047, 4048, 4063, 4064, 4065, 4095, 4096, 4097,
+            4575, 4576, 4577, 4608, 5001, 8192, MAX,
+        ] {
+            for field in [0, 1, 16, 95, 96, 97, 112, 113, 200] {
+                let aad = &aad[..field];
+                let mut want = message;
+                let mut wanted_tag = [0u8; TAG];
+                generic
+                    .encrypt(&nonce, aad, &mut want[..len], &mut wanted_tag)
+                    .expect("encrypt");
+
+                let mut got = message;
+                let mut tag = [0u8; TAG];
+                siv.encrypt(&nonce, aad, &mut got[..len], &mut tag).unwrap();
+                let at = aad.len();
+                assert_eq!(got[..len], want[..len], "{len} {at}");
+                assert_eq!(tag, wanted_tag, "tag {len} {at}");
+
+                siv.decrypt(&nonce, aad, &mut got[..len], &tag)
+                    .unwrap_or_else(|e| panic!("{len} {at}: {e:?}"));
+                assert_eq!(got[..len], message[..len], "{len} {at}");
+            }
+        }
+    }
+
+    /// The same for a message short enough to be hashed in one run
+    /// with nothing built first, under a key of each width, since
+    /// that message's cipher is expanded here rather than by the
+    /// cipher's own type: every length up to a group and a little,
+    /// with additional data either side of what fits that run.
+    pub(crate) fn agrees_when_short(under: &crate::features::Under) {
+        short::<Aes128>(under, &Key::from([0x21u8; 16]));
+        short::<Aes256>(under, &Key::from([0x43u8; 32]));
+    }
+
+    /// [`agrees_when_short`] for one cipher.
+    fn short<C>(under: &crate::features::Under, key: &C::Key)
+    where
+        C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>,
+    {
+        const MAX: usize = (GROUP + 1) * BLOCK + 3;
+        let nonce = [0x37u8; NONCE];
+        let aad = [0x5au8; 130];
+        let message: [u8; MAX] = core::array::from_fn(|i| (i * 9 + 4) as u8);
+
+        let generic = GcmSiv::<C>::new(Context::portable(), key);
+        let siv = GcmSiv::<C>::new(under.ctx(), key);
+        for len in 0..=MAX {
+            for field in [0, 1, 15, 16, 17, 47, 48, 49, 96, 97, 112, 113, 130] {
+                let aad = &aad[..field];
+                let mut want = message;
+                let mut wanted_tag = [0u8; TAG];
+                generic
+                    .encrypt(&nonce, aad, &mut want[..len], &mut wanted_tag)
+                    .expect("encrypt");
+
+                let mut got = message;
+                let mut tag = [0u8; TAG];
+                siv.encrypt(&nonce, aad, &mut got[..len], &mut tag).unwrap();
+                let at = aad.len();
+                assert_eq!(got[..len], want[..len], "{len} {at}");
+                assert_eq!(tag, wanted_tag, "tag {len} {at}");
+
+                siv.decrypt(&nonce, aad, &mut got[..len], &tag)
+                    .unwrap_or_else(|e| panic!("{len} {at}: {e:?}"));
+                assert_eq!(got[..len], message[..len], "{len} {at}");
+            }
         }
     }
 
