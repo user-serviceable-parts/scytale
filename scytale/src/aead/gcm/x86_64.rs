@@ -86,11 +86,11 @@ const WIDE_AGGREGATE_SPAN: usize = WIDE_AGGREGATE * BLOCK;
 /// the wider loops do not save what those cost.
 ///
 /// Measured on an Arrow Lake P-core, a message at a time under
-/// GCM-SIV: encrypting, the wider table breaks even near 130 blocks,
-/// and decrypting near 220, where the narrower loop already runs
-/// the cipher and the hash together. One figure for both, set where
-/// encrypting gains a tenth and decrypting gives up a fortieth.
-const WIDE_WORTH_IT: usize = 192;
+/// GCM-SIV: encrypting, the wider table breaks even near 128 blocks
+/// and is ahead by 7% at 160; decrypting it is behind until about
+/// 160 and ahead by 9% at 192. One figure serves both: below it
+/// encrypting gives up a hundredth or two, and nothing more.
+const WIDE_WORTH_IT: usize = 160;
 
 /// The field polynomial's low half in GHASH's reversed bit order,
 /// where the reduction can reach it without a register to hold it.
@@ -242,17 +242,18 @@ fn store(slot: &mut [u64; 2], pair: [u64; 2]) {
     }
 }
 
-/// `value` as a block, least significant byte first, put in memory
-/// by a single store.
+/// Writes `block` again where it lies, as a single store.
 ///
 /// For GCM-SIV's counter, which the counter loops load whole as soon
 /// as it is made; see [`store`] for what two narrower stores cost.
 /// Written out, because the compiler turns anything it can see into
-/// back into the two stores.
-pub(crate) fn whole(value: u128) -> [u8; BLOCK] {
-    let mut block = core::mem::MaybeUninit::<[u8; BLOCK]>::uninit();
-    // SAFETY: SSE2 is part of the architecture, and the store fills
-    // the block, which is sixteen bytes.
+/// back into the two stores, and in place, because a block handed
+/// back by value may be copied to where it is wanted, which is a
+/// load and a store more on the path the cipher waits on.
+pub(crate) fn whole(block: &mut [u8; BLOCK]) {
+    let value = u128::from_le_bytes(*block);
+    // SAFETY: SSE2 is part of the architecture, and the store is the
+    // sixteen bytes of the block.
     unsafe {
         core::arch::asm!(
             "movq xmm0, {low}",
@@ -266,7 +267,6 @@ pub(crate) fn whole(value: u128) -> [u8; BLOCK] {
             out("xmm1") _,
             options(nostack, preserves_flags),
         );
-        block.assume_init()
     }
 }
 

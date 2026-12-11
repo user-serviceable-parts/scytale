@@ -137,8 +137,10 @@ pub struct GcmSiv<C: BlockCipher<Block = [u8; BLOCK], Key: SivKey>> {
     ctx: Context,
     cipher: C,
     key_len: usize,
-    /// How to reach the round keys of a cipher derived from this key,
-    /// where this processor has the loops that want them.
+    /// Set where this processor has loops that run over a derived
+    /// cipher's round keys and `C` is a cipher they can read. Only
+    /// that it is set is looked at: each message's keys are expanded
+    /// for it apart from `C`, and nothing is reached through this.
     ///
     /// Encrypting, the counter runs on its own: the tag covers the
     /// plaintext and the counter comes from the tag, so the hash must
@@ -705,14 +707,13 @@ impl Native<'_> {
         // The tag covers the plaintext and the counter comes from the
         // tag, so the hash must finish before the cipher starts.
         let tag = self.seal(digest(ctx, hash_key, aad, data), nonce);
-        let counter = counter_of(&tag);
+        let mut counter = counter_of(&tag);
         // Stored whole where there is a way to. The tag has only now
         // left the cipher, in registers, and the counter loops load
         // the counter whole: from two halves they would wait for
         // both to reach the cache.
         #[cfg(target_arch = "x86_64")]
-        let counter = gcm::native::whole(u128::from_le_bytes(counter));
-        let mut counter = counter;
+        gcm::native::whole(&mut counter);
         let (whole, tail) = data.as_chunks_mut::<BLOCK>();
         self.counter(&mut counter, whole.as_flattened_mut());
         self.steal(&mut counter, tail);
@@ -1093,8 +1094,8 @@ pub(crate) mod tests {
         let generic = { GcmSiv::<Aes128>::new(Context::portable(), &key) };
         let siv = GcmSiv::<Aes128>::new(under.ctx(), &key);
         for len in [
-            0, 15, 16, 111, 112, 113, 127, 128, 129, 2863, 3040, 3041, 3056,
-            3057, 3072, 3900, 4047, 4048, 4063, 4064, 4065, 4095, 4096, 4097,
+            0, 15, 16, 111, 112, 113, 127, 128, 129, 2351, 2528, 2529, 2544,
+            2545, 2560, 3900, 4047, 4048, 4063, 4064, 4065, 4095, 4096, 4097,
             4575, 4576, 4577, 4608, 5001, 8192, MAX,
         ] {
             for field in [0, 1, 16, 95, 96, 97, 112, 113, 200] {

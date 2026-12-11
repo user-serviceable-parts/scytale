@@ -339,7 +339,7 @@ mod tests {
             want.update(&data[..len]);
             want.pad();
             let want = want.finish();
-            for hint in [0, 1, 191, 192, 255, 256, MANY] {
+            for hint in [0, 1, 159, 160, 161, MANY] {
                 let mut got = Polyval::new(Context::default(), &h, hint);
                 got.update(&data[..len]);
                 got.pad();
