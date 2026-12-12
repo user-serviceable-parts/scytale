@@ -2972,14 +2972,15 @@ where
                     let _ = gcm128.encrypt(&NONCE, &[], d, gcm_tag);
                 }),
             ));
+            // Decryption is the one call, as a record's is, and the
+            // tag it is given never matches. The whole of the work
+            // is done before the tag is looked at, so the figure is
+            // the decryption with the wipe of the refused buffer on
+            // top: one more pass that writes and reads nothing.
             tasks.push((
                 "aes-128-gcm-dec",
                 Box::new(|d: &mut [u8]| {
-                    let Ok(mut state) = gcm128.decryptor(&NONCE) else {
-                        return;
-                    };
-                    let _ = state.update(d);
-                    let _ = state.verify(&CHECKED_TAG);
+                    let _ = gcm128.decrypt(&NONCE, &[], d, &CHECKED_TAG);
                 }),
             ));
         }
@@ -2993,20 +2994,13 @@ where
             tasks.push((
                 "aes-256-gcm-dec",
                 Box::new(|d: &mut [u8]| {
-                    let Ok(mut state) = gcm256.decryptor(&NONCE) else {
-                        return;
-                    };
-                    let _ = state.update(d);
-                    let _ = state.verify(&CHECKED_TAG);
+                    let _ = gcm256.decrypt(&NONCE, &[], d, &CHECKED_TAG);
                 }),
             ));
         }
         // The three below have no form that takes a message in
-        // pieces, so their decryption is the one call, and the tag
-        // it is given never matches. All three do the whole of the
-        // work before they look at the tag, so the figure is the
-        // decryption, with the wipe of the refused buffer on top:
-        // one more pass that writes and reads nothing.
+        // pieces, so their decryption is the one call too, measured
+        // as GCM's is above.
         {
             tasks.push((
                 "aes-128-gcm-siv-enc",
