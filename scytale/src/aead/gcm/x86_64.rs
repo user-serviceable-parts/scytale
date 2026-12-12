@@ -2428,8 +2428,9 @@ macro_rules! ghash_step {
 /// The end of a message's hash, and its tag: the block at `first`
 /// where that is not null, then `blocks` blocks at `data`, then the
 /// block at `last` where that is not null, cut to the bytes `keep`
-/// has ones for, then the lengths, all under one reduction. The result goes to `tag` under `mask`, which is then
-/// wiped, and never to memory on its own.
+/// has ones for, then the lengths, all under one reduction. The
+/// result goes to `tag` under `mask`, which is then wiped, and never
+/// to memory on its own.
 ///
 /// The lengths are made in a register from `bits`, the additional
 /// data's and then the message's. Written to memory as two words and
