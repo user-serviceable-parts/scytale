@@ -145,11 +145,15 @@ crate::features::kernels! {
         Portable => (),
     ];
 
-    /// XTS's kernels, best first, as CBC's.
+    /// XTS's kernels, best first, as CBC's, but that the wider loop
+    /// makes its tweaks in the registers too, with a carry-less
+    /// multiply at both widths.
     pub(crate) const XTS for xts
         tested by crate::cipher::mode::xts::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
-        Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
+        Vaes => (
+            x86_64: Aes, Ssse3, Pclmulqdq, Avx, Avx2, Vaes, Vpclmulqdq
+        ),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
         #[cfg(target_arch = "aarch64")]
