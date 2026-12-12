@@ -521,6 +521,34 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Gcm<C> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl<C: BlockCipher<Block = [u8; BLOCK]>> Gcm<C> {
+    /// A whole message through the engine's own path for one, where
+    /// it has one: the counter over `data`, and the tag, to hand out
+    /// or to compare. `None`, with nothing done, where it has not,
+    /// and the message then goes the way one in pieces does.
+    ///
+    /// The limits are the ones [`Core`] keeps, checked before
+    /// anything is written.
+    fn whole(
+        &self,
+        nonce: &[u8; SHORT_NONCE],
+        aad: &[u8],
+        data: &mut [u8],
+        direction: Direction,
+    ) -> Result<Option<[u8; TAG]>, Error> {
+        let Engine::Native(engine) = &self.engine else {
+            return Ok(None);
+        };
+        if (aad.len() as u64).checked_mul(8).is_none()
+            || data.len() as u64 > MAX_MESSAGE
+        {
+            return Err(Error::MessageTooLong);
+        }
+        Ok(engine.whole(&self.cipher, nonce, aad, data, direction))
+    }
+}
+
 impl<C: BlockCipher<Block = [u8; BLOCK]>> features::sealed::Sealed for Gcm<C> {}
 
 impl<C: BlockCipher<Block = [u8; BLOCK]>> Dispatcher for Gcm<C> {
@@ -553,6 +581,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Aead for Gcm<C> {
         data: &mut [u8],
         tag: &mut Self::Tag,
     ) -> Result<(), Error> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(made) = self.whole(nonce, aad, data, Direction::Encrypt)? {
+            *tag = made;
+            return Ok(());
+        }
         // Built here rather than through `encryptor`: a 96-bit nonce
         // needs no checking, and without the `Result` to unwrap the
         // state is built where it is used instead of being built
@@ -577,6 +610,14 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Aead for Gcm<C> {
         data: &mut [u8],
         tag: &Self::Tag,
     ) -> Result<(), Error> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(made) = self.whole(nonce, aad, data, Direction::Decrypt)? {
+            if constant_time::equal(&made, tag) {
+                return Ok(());
+            }
+            data.fill(0);
+            return Err(Error::AuthenticationFailed);
+        }
         // As in `encrypt`.
         let mut state = Decryptor {
             core: Core::new(self, nonce),
@@ -1088,6 +1129,7 @@ pub(crate) mod tests {
         published_test_cases(under);
         the_engines_agree(under);
         the_engines_agree_on_a_long_nonce(under);
+        one_call_matches_pieces(under);
         the_start_is_the_standards(under);
         crate::aead::gcm_siv::tests::agrees(under);
         crate::aead::gcm_siv::tests::agrees_when_long(under);
@@ -1430,6 +1472,68 @@ pub(crate) mod tests {
                 }
                 d.verify(&tb).unwrap();
                 assert_eq!(c[..len], message[..len], "{len} in {piece}");
+            }
+        }
+    }
+
+    /// A message given whole goes a way of its own where the engine
+    /// has one, with the end of the additional data, the end of the
+    /// message and the lengths hashed as one run. It must agree with
+    /// the message given in pieces, which shares none of that: at
+    /// every shape of additional data against every shape of message
+    /// short of a group and around one, and either side of the place
+    /// the counter's last byte first carries.
+    fn one_call_matches_pieces(under: &features::Under) {
+        const MAX: usize = 4200;
+        let gcm = Gcm::<Aes128>::new(under.ctx(), &Key::from([0x5eu8; 16]));
+        let nonce = [0xffu8; 12];
+        let aad: [u8; 100] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let message: [u8; MAX] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+
+        let carries = 254 * BLOCK;
+        let long = [
+            255,
+            256,
+            257,
+            carries - 1,
+            carries,
+            carries + 1,
+            carries + BLOCK - 1,
+            carries + BLOCK,
+            carries + BLOCK + 1,
+            MAX,
+        ];
+        for aad in (0..=34).chain([47, 48, 49, 100]).map(|n| &aad[..n]) {
+            for len in (0..=145).chain(long) {
+                let mut pieces = message;
+                let mut e = gcm.encryptor(&nonce).unwrap();
+                e.aad(aad).unwrap();
+                e.update(&mut pieces[..len]).unwrap();
+                let expected = e.finalize();
+
+                let at = (aad.len(), len);
+                let mut whole = message;
+                let mut tag = [0u8; TAG];
+                gcm.encrypt(&nonce, aad, &mut whole[..len], &mut tag)
+                    .unwrap();
+                assert_eq!(whole[..len], pieces[..len], "ciphertext, {at:?}");
+                assert_eq!(whole[len..], message[len..], "past, {at:?}");
+                assert_eq!(tag, expected, "tag, {at:?}");
+
+                gcm.decrypt(&nonce, aad, &mut whole[..len], &tag).unwrap();
+                assert_eq!(whole[..], message[..], "plaintext, {at:?}");
+
+                // A tag that is wrong in its last bit alone is still
+                // refused, and nothing of the message is left.
+                let mut bad = tag;
+                bad[TAG - 1] ^= 1;
+                let mut refused = pieces;
+                assert_eq!(
+                    gcm.decrypt(&nonce, aad, &mut refused[..len], &bad),
+                    Err(Error::AuthenticationFailed),
+                    "{at:?}"
+                );
+                assert!(refused[..len].iter().all(|&b| b == 0), "{at:?}");
             }
         }
     }

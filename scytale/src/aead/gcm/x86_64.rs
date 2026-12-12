@@ -177,6 +177,19 @@ static SIV_WIDE_OFFSETS: At16<[u8; 2 * BLOCK * (GROUP + 1)]> = {
     At16(b)
 };
 
+/// Sixteen bytes of ones and then sixteen of zeros. Read from
+/// `BLOCK - n` bytes in, it is the mask that keeps the first `n`
+/// bytes of a block, and read from the start it keeps them all.
+static KEEP: [u8; 2 * BLOCK] = {
+    let mut b = [0u8; 2 * BLOCK];
+    let mut i = 0;
+    while i < BLOCK {
+        b[i] = 0xff;
+        i += 1;
+    }
+    b
+};
+
 /// The powers of the subkey the narrower loop wants, aligned so the
 /// older vector instructions can read them from memory.
 type Powers = At16<[[u64; 2]; 2 * GROUP]>;
@@ -510,14 +523,84 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
         let Some(schedule) = (self.keys)(cipher) else {
             return false;
         };
-        let [a, b, c, d, e, f, g, h, i, j, k, l] = *nonce;
-        let low = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
-        let high = u64::from_le_bytes([i, j, k, l, 0, 0, 0, 0]);
+        let (low, high) = halves(nonce);
         // SAFETY: an engine exists only where the list chose one of
         // this file's rows, whose features include AES-NI.
         unsafe { start_blocks(schedule, low, high, mask, counter) };
         true
     }
+
+    /// A whole message under a 96-bit nonce, in one call: the
+    /// counter over `data`, and the tag of it and `aad`, which the
+    /// caller hands out or compares. `None`, with nothing written,
+    /// where `cipher` is not one whose round keys these instructions
+    /// can read. The caller has checked the lengths against the
+    /// mode's limits.
+    ///
+    /// This is the message that arrives in pieces with everything
+    /// known at once, and that is what it saves. Nothing is kept
+    /// between calls, so nothing is stored to be read straight back;
+    /// and the end of the message is in hand when the hash reaches
+    /// it, so the last blocks and the lengths are hashed as one run
+    /// with one reduction, where the pieces pay for a reduction each.
+    /// For a message of a block or two that is a third of the cost.
+    pub(crate) fn whole(
+        &self,
+        cipher: &C,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        data: &mut [u8],
+        direction: Direction,
+    ) -> Option<[u8; BLOCK]> {
+        let schedule = (self.keys)(cipher)?;
+        let (low, high) = halves(nonce);
+        let (mut mask, mut counter) = ([0u8; BLOCK], [0u8; BLOCK]);
+        // SAFETY: as in `start`.
+        unsafe { start_blocks(schedule, low, high, &mut mask, &mut counter) };
+        // The caller's check is what keeps these from overflowing.
+        let aad_bits = (aad.len() as u64).wrapping_mul(8);
+        let message_bits = (data.len() as u64).wrapping_mul(8);
+
+        let mut hasher = Hasher::new(self);
+        // A group or more goes through the loops that run the cipher
+        // and the hash together, which leave only a part of a block
+        // for the end. Less than a group is all the end's, and the
+        // last block of the additional data can then wait and join
+        // the same run, which is what a record's few bytes of header
+        // would otherwise pay a reduction of their own for.
+        let (aad, rest) = if data.len() >= SPAN {
+            hasher.hash(aad);
+            hasher.pad();
+            let whole = data.len() - data.len() % BLOCK;
+            let (bulk, rest) = data.split_at_mut(whole);
+            hasher.bulk(cipher, &mut counter, direction, bulk);
+            (&[][..], rest)
+        } else {
+            let (head, tail) =
+                aad.split_at(aad.len().saturating_sub(1) / BLOCK * BLOCK);
+            hasher.hash(head);
+            (tail, data)
+        };
+        Some(hasher.close(
+            schedule,
+            &counter,
+            direction,
+            aad,
+            rest,
+            [aad_bits, message_bits],
+            &mut mask,
+        ))
+    }
+}
+
+/// A 96-bit nonce as [`start_blocks`] takes it: its first eight bytes
+/// and its last four, as little-endian words.
+fn halves(nonce: &[u8; 12]) -> (u64, u64) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l] = *nonce;
+    (
+        u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+        u64::from_le_bytes([i, j, k, l, 0, 0, 0, 0]),
+    )
 }
 
 /// The work of [`Engine::start`]: `low` and `high` are the nonce's
@@ -1208,6 +1291,133 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hasher<'a, C> {
                 self.hash(rest);
             }
         }
+    }
+
+    /// The end of a message, all of it at once: the counter over
+    /// `rest`, which is less than a group and need not be whole
+    /// blocks, then the hash of the ciphertext and of `bits`, the
+    /// lengths of the additional data and of the message, and the tag
+    /// that makes under `mask`. The mask is wiped on the way out.
+    ///
+    /// `aad` is the end of the additional data where that has not
+    /// been hashed yet, a block or less, and comes before the rest.
+    ///
+    /// The hash is one run under one reduction, and the tag leaves
+    /// the register it was made in. A part of a block is worked on in
+    /// a block of its own, since the loops read and write whole ones.
+    #[allow(clippy::too_many_arguments)]
+    fn close(
+        &mut self,
+        schedule: Schedule<'_>,
+        counter: &[u8; BLOCK],
+        direction: Direction,
+        aad: &[u8],
+        rest: &mut [u8],
+        bits: [u64; 2],
+        mask: &mut [u8; BLOCK],
+    ) -> [u8; BLOCK] {
+        debug_assert!(aad.len() <= BLOCK && rest.len() < SPAN);
+        let (whole, part) = rest.as_chunks_mut::<BLOCK>();
+        let blocks = whole.len();
+        let whole = whole.as_flattened_mut();
+        let mut last = [0u8; BLOCK];
+        last[..part.len()].copy_from_slice(part);
+        let partial = !part.is_empty();
+
+        let subkey = &self.engine.subkey;
+        // The lengths are a block of the run too, and the table has a
+        // group of powers. Where the run would be longer than that,
+        // the additional data is hashed apart, and where it still
+        // would be, which is seven blocks and a part of one, so are
+        // the whole blocks.
+        let ends = usize::from(partial) + 1;
+        let mut first = [0u8; BLOCK];
+        first[..aad.len()].copy_from_slice(aad);
+        let mut lead = !aad.is_empty();
+        if lead && 1 + blocks + ends > GROUP {
+            self.digest.absorb(subkey, &first, 1);
+            lead = false;
+        }
+        let apart = blocks + ends > GROUP;
+        let hashed = if apart { 0 } else { blocks };
+        let steps = usize::from(lead) + hashed + ends;
+        let cipher = |whole: &mut [u8], last: &mut [u8; BLOCK]| {
+            // SAFETY: the instructions were confirmed at
+            // construction and the schedule holds `rounds + 1` round
+            // keys. `blocks` is under a group, so it indexes the
+            // bodies, with `whole` exactly that many blocks, and it
+            // is an entry of the offsets. No counter here carries
+            // out of its byte: `bulk` leaves the counter where the
+            // next block may take it as it is, and a message short
+            // of a group starts at two.
+            unsafe {
+                if blocks > 0 {
+                    TAILS[blocks - 1](
+                        schedule.keys(),
+                        schedule.rounds(),
+                        counter.as_ptr(),
+                        whole.as_mut_ptr(),
+                    );
+                }
+                if partial {
+                    tail_at(
+                        schedule.keys(),
+                        schedule.rounds(),
+                        counter.as_ptr(),
+                        OFFSETS.0.as_ptr().add(BLOCK * blocks),
+                        last.as_mut_ptr(),
+                    );
+                }
+            }
+        };
+
+        if direction == Direction::Encrypt {
+            cipher(whole, &mut last);
+        }
+        if apart {
+            self.digest.absorb(subkey, whole, blocks);
+        }
+        let mut tag = [0u8; BLOCK];
+        // SAFETY: the instructions were confirmed at construction.
+        // `steps` is one to a group, and the power is the one the
+        // first of them meets; `first` is a block; `whole` holds at
+        // least `hashed` blocks; `last` is a block, read only where
+        // there is a part of one; the mask keeps `part.len()` bytes
+        // of it, or all of it where that is none, and is sixteen
+        // bytes either way.
+        unsafe {
+            close_hash(
+                self.digest.y.as_ptr(),
+                subkey.powers.0.as_ptr().add(2 * (steps - 1)).cast::<u8>(),
+                if lead {
+                    first.as_ptr()
+                } else {
+                    core::ptr::null()
+                },
+                whole.as_ptr(),
+                hashed,
+                if partial {
+                    last.as_ptr()
+                } else {
+                    core::ptr::null()
+                },
+                KEEP.as_ptr().add((BLOCK - part.len()) % BLOCK),
+                bits,
+                mask.as_mut_ptr(),
+                tag.as_mut_ptr(),
+            );
+        }
+        if direction == Direction::Decrypt {
+            cipher(whole, &mut last);
+        }
+        part.copy_from_slice(&last[..part.len()]);
+        // Message, and past its end the keystream that was not used.
+        // Sixteen stores, which a message of whole blocks, having
+        // put nothing there, need not pay for.
+        if partial {
+            last.zeroize();
+        }
+        tag
     }
 }
 
@@ -2154,6 +2364,159 @@ tail!(
 /// The bodies by block count, so a tail of `n` blocks is one pass.
 static TAILS: [unsafe fn(*const u32, usize, *const u8, *mut u8); 7] =
     [tail1, tail2, tail3, tail4, tail5, tail6, tail7];
+
+/// One block of a tail, at the counter `offset` points to among the
+/// [`OFFSETS`]: the part of a block a message ends in, which comes
+/// after whole ones that went through a body of their own.
+///
+/// # Safety
+/// As the bodies above; `offset` must point at sixteen bytes and
+/// `data` at one block.
+unsafe fn tail_at(
+    rk: *const u32,
+    rounds: usize,
+    counter: *const u8,
+    offset: *const u8,
+    data: *mut u8,
+) {
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu xmm0, [{counter}]",
+            "vpaddb xmm0, xmm0, [{offset}]",
+            "vmovdqu xmm8, [{rk}]",
+            "vpxor xmm0, xmm0, xmm8",
+            crate::cipher::aes::x86_64::straight_rounds!(
+                vex, "vmovdqu", "xmm8", "vaesenc", "vaesenclast",
+                ["xmm0"]),
+            "vpxor xmm0, xmm0, [{data}]",
+            "vmovdqu [{data}], xmm0",
+            rk = in(reg) rk,
+            nr = in(reg) rounds,
+            last = in(reg) rk.add(4 * rounds),
+            counter = in(reg) counter,
+            offset = in(reg) offset,
+            data = in(reg) data,
+            out("xmm0") _, out("xmm8") _,
+            options(nostack),
+        );
+    }
+}
+
+/// One step of the hash over the block in register 14, already in the
+/// order the multiplication wants, added to sums that already hold
+/// something. Register 9 is whatever the block is to be joined by
+/// first, which is the running hash for the first block of a run and
+/// nothing after it, so the step leaves it clear.
+macro_rules! ghash_step {
+    () => {
+        concat!(
+            "vpxor xmm14, xmm14, xmm9\n",
+            "vpxor xmm9, xmm9, xmm9\n",
+            "vpshufd xmm15, xmm14, 0x4e\n",
+            "vpxor xmm15, xmm15, xmm14\n",
+            "vpclmulqdq xmm15, xmm15, [{pw} + 16], 0x00\n",
+            "vpxor xmm12, xmm12, xmm15\n",
+            "vpclmulqdq xmm15, xmm14, [{pw}], 0x00\n",
+            "vpxor xmm11, xmm11, xmm15\n",
+            "vpclmulqdq xmm14, xmm14, [{pw}], 0x11\n",
+            "vpxor xmm13, xmm13, xmm14\n",
+            "sub {pw}, 32\n",
+        )
+    };
+}
+
+/// The end of a message's hash, and its tag: the block at `first`
+/// where that is not null, then `blocks` blocks at `data`, then the
+/// block at `last` where that is not null, cut to the bytes `keep`
+/// has ones for, then the lengths, all under one reduction. The
+/// result goes to `tag` under `mask`, which is then wiped, and never
+/// to memory on its own.
+///
+/// The lengths are made in a register from `bits`, the additional
+/// data's and then the message's. Written to memory as two words and
+/// read back as a block, they would not be forwarded.
+///
+/// # Safety
+/// Requires the instructions [`NARROW`] asks for. `y` must point at
+/// the running hash; `pw` at the power the first block hashed meets,
+/// counting the lengths as a block; `first` and `last` each at a
+/// block, or be null; `data` at `blocks` blocks; `keep` at sixteen
+/// bytes; and `mask` and `tag` at a block each.
+#[allow(clippy::too_many_arguments)]
+unsafe fn close_hash(
+    y: *const u64,
+    pw: *const u8,
+    first: *const u8,
+    data: *const u8,
+    blocks: usize,
+    last: *const u8,
+    keep: *const u8,
+    bits: [u64; 2],
+    mask: *mut u8,
+    tag: *mut u8,
+) {
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu xmm10, [rip + {bswap}]",
+            "vmovdqu xmm9, [{y}]",
+            "vpshufd xmm9, xmm9, 0x4e",
+            "vpxor xmm11, xmm11, xmm11",
+            "vpxor xmm12, xmm12, xmm12",
+            "vpxor xmm13, xmm13, xmm13",
+            "test {first}, {first}",
+            "jz 5f",
+            "vmovdqu xmm14, [{first}]",
+            "vpshufb xmm14, xmm14, xmm10",
+            ghash_step!(),
+            "5:",
+            "test {n}, {n}",
+            "jz 3f",
+            "2:",
+            "vmovdqu xmm14, [{hash}]",
+            "vpshufb xmm14, xmm14, xmm10",
+            ghash_step!(),
+            "add {hash}, 16",
+            "dec {n}",
+            "jnz 2b",
+            "3:",
+            "test {last}, {last}",
+            "jz 4f",
+            "vmovdqu xmm14, [{last}]",
+            "vpand xmm14, xmm14, [{keep}]",
+            "vpshufb xmm14, xmm14, xmm10",
+            ghash_step!(),
+            "4:",
+            // Reversed as a block is, the lengths are the message's
+            // in the low half and the additional data's above it.
+            "vmovq xmm14, {message}",
+            "vpinsrq xmm14, xmm14, {aad}, 1",
+            ghash_step!(),
+            reduce!(narrow),
+            "vpshufb xmm15, xmm15, xmm10",
+            "vpxor xmm15, xmm15, [{mask}]",
+            "vmovdqu [{tag}], xmm15",
+            "vpxor xmm14, xmm14, xmm14",
+            "vmovdqu [{mask}], xmm14",
+            y = in(reg) y,
+            pw = inout(reg) pw => _,
+            hash = inout(reg) data => _,
+            n = inout(reg) blocks => _,
+            first = in(reg) first,
+            last = in(reg) last,
+            keep = in(reg) keep,
+            aad = in(reg) bits[0],
+            message = in(reg) bits[1],
+            mask = in(reg) mask,
+            tag = in(reg) tag,
+            bswap = sym BSWAP,
+            poly = sym POLYNOMIAL,
+            out("xmm9") _, out("xmm10") _, out("xmm11") _,
+            out("xmm12") _, out("xmm13") _, out("xmm14") _,
+            out("xmm15") _,
+            options(nostack),
+        );
+    }
+}
 
 tail!(siv_tail1, SIV_OFFSETS, [("xmm0", "0")]);
 tail!(siv_tail2, SIV_OFFSETS, [("xmm0", "0"), ("xmm1", "16")]);
