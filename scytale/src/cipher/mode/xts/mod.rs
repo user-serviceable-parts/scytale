@@ -632,6 +632,29 @@ pub(crate) mod tests {
                 assert_eq!(got[..len], message[..len], "decrypt {len}, {i}");
             }
         }
+
+        // Many sectors, and so many first tweaks, at a length that
+        // takes the tweak on from one group of the wider width to the
+        // next and then into the narrower bodies. A loop that makes
+        // its own tweaks goes wrong only for the ones whose top bits
+        // come back through the polynomial in some way it mishandles,
+        // which one sector's tweaks need not show.
+        const LEN: usize = 3 * 16 * BLOCK + 5 * BLOCK + 3;
+        for sector in 0..256u32 {
+            let mut t = [0u8; BLOCK];
+            t[..4].copy_from_slice(
+                &sector.wrapping_mul(0x9e37_79b9).to_le_bytes(),
+            );
+            let mut want = [0u8; LEN];
+            want.copy_from_slice(&message[..LEN]);
+            all[all.len() - 1].encrypt(&t, &mut want).unwrap();
+            let mut got = [0u8; LEN];
+            got.copy_from_slice(&message[..LEN]);
+            all[0].encrypt(&t, &mut got).unwrap();
+            assert_eq!(got, want, "encrypt, sector {sector}");
+            all[0].decrypt(&t, &mut got).unwrap();
+            assert_eq!(got[..], message[..LEN], "decrypt, sector {sector}");
+        }
     }
 
     #[test]
