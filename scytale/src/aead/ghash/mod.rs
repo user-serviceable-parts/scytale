@@ -9,11 +9,13 @@
 //!
 //! # Speed
 //!
-//! The portable multiplication walks all 128 bits with masks rather
-//! than branches, and uses no lookup tables, so it takes the same
-//! time whatever the key and leaks nothing through the cache. It is
-//! also slow, and it is nearly all of GCM's cost. Where the processor
-//! has a carry-less multiply instruction, that is used instead.
+//! The portable multiplication is built out of integer multiplies
+//! over masked operands, with no branches and no lookup tables, so
+//! it leaks nothing through the cache and takes the same time
+//! whatever the key wherever the processor's own multiply does; see
+//! [`multiply`]. It is still tens of times slower than a carry-less
+//! multiply instruction, and where the processor has one, that is
+//! used instead.
 //!
 //! Each block's hash depends on the one before it, so the multiplies
 //! cannot overlap and the cost is the whole latency of the chain.
@@ -344,37 +346,111 @@ pub(crate) fn halve(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(word)
 }
 
+/// Every fourth bit of a word, from the lowest.
+const STRIPE: u64 = 0x1111_1111_1111_1111;
+
+/// The low half of the carry-less product of `x` and `y`.
+///
+/// An integer multiply is a carry-less one with carries added, and
+/// the carries are what this keeps out of the way. Each operand is
+/// split into four words holding every fourth bit, so the set bits
+/// of any one are four places apart. Multiplying two of those adds
+/// at most fifteen ones into any place of the product but the top
+/// one, and fifteen fits in the place and the three clear bits above
+/// it; the top place can take sixteen, and what that carries leaves
+/// the word. So no carry reaches the next place that matters, and
+/// the lowest bit of each is the sum of that place without carries.
+/// Sixteen such products, gathered by which places they land on and
+/// masked back to those places, make the whole.
+///
+/// The high half of the product is the low half of the product of
+/// the operands with their bits turned round, turned round again;
+/// see [`multiply`].
+#[inline]
+fn carryless(x: u64, y: u64) -> u64 {
+    let x = [
+        x & STRIPE,
+        x & STRIPE << 1,
+        x & STRIPE << 2,
+        x & STRIPE << 3,
+    ];
+    let y = [
+        y & STRIPE,
+        y & STRIPE << 1,
+        y & STRIPE << 2,
+        y & STRIPE << 3,
+    ];
+    let mut z = 0;
+    // Place `k` of the product takes every pair whose places add to
+    // it, or to four more.
+    for k in 0..4 {
+        let mut sum = 0u64;
+        for i in 0..4 {
+            sum ^= x[i].wrapping_mul(y[(k + 4 - i) % 4]);
+        }
+        z |= sum & STRIPE << k;
+    }
+    z
+}
+
 /// Multiplies `value` by `h` in the field, in place.
 ///
-/// This is the schoolbook method of SP 800-38D: walk the bits of one
-/// operand, adding a running double of the other wherever a bit is
-/// set. The choice of whether to add is made with a mask rather than
-/// a branch, and the whole 128 iterations always run, so the time
-/// taken does not depend on either operand.
+/// Three carry-less multiplications of 64 bits by 64, as Karatsuba
+/// has it, each made of integer multiplies over masked operands; see
+/// [`carryless`]. That gives low halves only, so each is done twice,
+/// the second time with the bits of both operands turned round, which
+/// gives the high half turned round. The method is BearSSL's
+/// `ghash_ctmul64`, by Thomas Pornin.
+///
+/// There are no branches and no tables, and every operation is one
+/// whose time does not depend on its operands, on one condition:
+/// that the processor's integer multiply is such an operation. It is
+/// on the processors this is likely to run on, and is not on some
+/// small cores, which stop early for small operands, nor where the
+/// target has no multiplier and the compiler calls a routine;
+/// `SECURITY.md` says more. The code this replaced walked the 128
+/// bits of one operand with a mask and multiplied nothing, and was
+/// about seven times slower.
 fn multiply(value: &mut [u64; 2], h: &[u64; 2]) {
-    let (mut zh, mut zl) = (0u64, 0u64);
-    let (mut vh, mut vl) = (h[0], h[1]);
+    // GHASH numbers bits from the top, so the words as they are read
+    // hold the polynomials turned round. The product of two of 128
+    // bits has 255, so turned round in 256 it lies one place low,
+    // and the shift by one below puts that right.
+    let (y1, y0) = (value[0], value[1]);
+    let (h1, h0) = (h[0], h[1]);
+    let (y0r, y1r) = (y0.reverse_bits(), y1.reverse_bits());
+    let (h0r, h1r) = (h0.reverse_bits(), h1.reverse_bits());
 
-    for i in 0..128 {
-        // Bit i of `value`, counting from the most significant bit of
-        // its first byte, as GHASH numbers bits.
-        let bit = if i < 64 {
-            (value[0] >> (63 - i)) & 1
-        } else {
-            (value[1] >> (127 - i)) & 1
-        };
-        let add = 0u64.wrapping_sub(bit);
-        zh ^= vh & add;
-        zl ^= vl & add;
+    let z0 = carryless(y0, h0);
+    let z1 = carryless(y1, h1);
+    let z2 = carryless(y0 ^ y1, h0 ^ h1) ^ z0 ^ z1;
+    let z0h = carryless(y0r, h0r);
+    let z1h = carryless(y1r, h1r);
+    let z2h = carryless(y0r ^ y1r, h0r ^ h1r) ^ z0h ^ z1h;
+    // The top bit of a turned low half belongs to the half below.
+    let z0h = z0h.reverse_bits() >> 1;
+    let z1h = z1h.reverse_bits() >> 1;
+    let z2h = z2h.reverse_bits() >> 1;
 
-        // Double `v`, reducing when it overflows the field.
-        let overflow = 0u64.wrapping_sub(vl & 1);
-        vl = (vl >> 1) | (vh << 63);
-        vh = (vh >> 1) ^ (REDUCE & overflow);
-    }
+    // The 256-bit product, least significant word first.
+    let v = [z0, z0h ^ z2, z1 ^ z2h, z1h];
+    let v = [
+        v[0] << 1,
+        v[1] << 1 | v[0] >> 63,
+        v[2] << 1 | v[1] >> 63,
+        v[3] << 1 | v[2] >> 63,
+    ];
 
-    value[0] = zh;
-    value[1] = zl;
+    // The low half folded into the high one, a word at a time: each
+    // bit comes back at the four places the polynomial names.
+    let fold = |low: u64| low ^ low >> 1 ^ low >> 2 ^ low >> 7;
+    let spill = |low: u64| low << 63 ^ low << 62 ^ low << 57;
+    let v1 = v[1] ^ spill(v[0]);
+    let v2 = v[2] ^ fold(v[0]) ^ spill(v1);
+    let v3 = v[3] ^ fold(v1);
+
+    value[0] = v3;
+    value[1] = v2;
 }
 
 #[cfg(test)]
@@ -382,6 +458,107 @@ pub(crate) mod tests {
     extern crate std;
 
     use super::*;
+
+    /// Multiplies `value` by `h` in the field, in place, the way the
+    /// standard writes it down, to check the multiplies against.
+    ///
+    /// This is the schoolbook method of SP 800-38D: walk the bits of
+    /// one operand, adding a running double of the other wherever a
+    /// bit is set. It was the portable multiply until the one above
+    /// replaced it, and shares nothing with it.
+    fn by_the_book(value: &mut [u64; 2], h: &[u64; 2]) {
+        let (mut zh, mut zl) = (0u64, 0u64);
+        let (mut vh, mut vl) = (h[0], h[1]);
+
+        for i in 0..128 {
+            // Bit i of `value`, counting from the most significant bit of
+            // its first byte, as GHASH numbers bits.
+            let bit = if i < 64 {
+                (value[0] >> (63 - i)) & 1
+            } else {
+                (value[1] >> (127 - i)) & 1
+            };
+            let add = 0u64.wrapping_sub(bit);
+            zh ^= vh & add;
+            zl ^= vl & add;
+
+            // Double `v`, reducing when it overflows the field.
+            let overflow = 0u64.wrapping_sub(vl & 1);
+            vl = (vl >> 1) | (vh << 63);
+            vh = (vh >> 1) ^ (REDUCE & overflow);
+        }
+
+        value[0] = zh;
+        value[1] = zl;
+    }
+
+    /// The carry-less product of two words, a bit at a time.
+    fn product(x: u64, y: u64) -> u128 {
+        let mut z = 0u128;
+        for i in 0..64 {
+            z ^=
+                u128::from(y) << i & 0u128.wrapping_sub(u128::from(x >> i & 1));
+        }
+        z
+    }
+
+    /// The masked multiplies give the low half of the product, and
+    /// the high half through turning the bits round: on a spread of
+    /// values, and on the ones that make the most carries to keep
+    /// out, which are the ones with every bit set.
+    #[test]
+    fn masked_multiplies_are_carryless() {
+        let mut words =
+            std::vec![0, 1, !0, STRIPE, !STRIPE, 1 << 63, 0xf << 60];
+        for seed in 0..200 {
+            words.extend(values(seed));
+        }
+        for &x in &words {
+            for &y in &words {
+                let want = product(x, y);
+                assert_eq!(carryless(x, y), want as u64, "{x:x} {y:x}");
+                let high = carryless(x.reverse_bits(), y.reverse_bits());
+                assert_eq!(
+                    high.reverse_bits() >> 1,
+                    (want >> 64) as u64,
+                    "high, {x:x} {y:x}"
+                );
+            }
+        }
+    }
+
+    /// The portable multiply against the standard's own method: a
+    /// spread of values, the edges, and every pair of single bits,
+    /// which between them reach every term of the product and of the
+    /// reduction one at a time.
+    #[test]
+    fn multiply_agrees_with_the_book() {
+        let check = |a: [u64; 2], b: [u64; 2]| {
+            let mut want = a;
+            by_the_book(&mut want, &b);
+            let mut got = a;
+            multiply(&mut got, &b);
+            assert_eq!(got, want, "{a:x?} * {b:x?}");
+        };
+        for seed in 0..2000 {
+            check(values(seed), values(seed ^ 0x5555_5555));
+        }
+        let edges = [[0, 0], [1 << 63, 0], [0, 1], [!0, !0], [!0, 0], [0, !0]];
+        for a in edges {
+            for b in edges {
+                check(a, b);
+            }
+        }
+        let bit = |i: u32| {
+            let v = 1u128 << i;
+            [(v >> 64) as u64, v as u64]
+        };
+        for i in 0..128 {
+            for j in 0..128 {
+                check(bit(i), bit(j));
+            }
+        }
+    }
 
     /// A cheap spread of test values. The multiply is linear in each
     /// operand, so agreement on a varied sample is strong evidence.
@@ -396,31 +573,31 @@ pub(crate) mod tests {
         [next(), next()]
     }
 
-    /// GHASH under one multiply: the multiply against the portable
-    /// one on a spread of values and on the edges, and the hash at
+    /// GHASH under one multiply: the multiply against the standard's
+    /// method on a spread of values and on the edges, and the hash at
     /// every length whole and in pieces.
     pub(crate) fn kernel(under: &features::Under) {
         let chosen = features::choose(under.ctx(), KERNELS);
         if let Some(fast) = chosen.and_then(arch::Multiply::of) {
-            carryless_multiply_agrees_with_portable(fast);
+            carryless_multiply_agrees_with_the_book(fast);
             carryless_multiply_handles_edges(fast);
         }
-        hashes_agree_with_portable_at_every_length(under);
+        hashes_agree_with_the_book_at_every_length(under);
     }
 
-    fn carryless_multiply_agrees_with_portable(fast: arch::Multiply) {
+    fn carryless_multiply_agrees_with_the_book(fast: arch::Multiply) {
         for seed in 0..500 {
             let h = values(seed);
             let start = values(seed ^ 0x5555_5555);
             let mut want = start;
-            multiply(&mut want, &h);
+            by_the_book(&mut want, &h);
             let mut got = start;
             fast.multiply(&mut got, &fast.prepare(&h));
             assert_eq!(got, want, "seed {seed}");
         }
     }
 
-    /// The hash of `data`, computed only with the portable multiply.
+    /// The hash of `data`, computed only with the standard's method.
     fn portably(key: &[u8; BLOCK], data: &[u8]) -> [u8; BLOCK] {
         let h = [halve(&key[..8]), halve(&key[8..])];
         let mut y = [0u64; 2];
@@ -429,7 +606,7 @@ pub(crate) mod tests {
             whole[..block.len()].copy_from_slice(block);
             y[0] ^= halve(&whole[..8]);
             y[1] ^= halve(&whole[8..]);
-            multiply(&mut y, &h);
+            by_the_book(&mut y, &h);
         }
         let mut out = [0u8; BLOCK];
         out[..8].copy_from_slice(&y[0].to_be_bytes());
@@ -437,10 +614,10 @@ pub(crate) mod tests {
         out
     }
 
-    /// Whatever path the processor takes must agree with the portable
-    /// one, at every length either side of a group boundary and
+    /// Whatever path the processor takes must agree with the
+    /// standard's method, at every length either side of a group boundary and
     /// whether the data arrives whole or in pieces.
-    fn hashes_agree_with_portable_at_every_length(under: &features::Under) {
+    fn hashes_agree_with_the_book_at_every_length(under: &features::Under) {
         let key: [u8; BLOCK] = core::array::from_fn(|i| (i as u8) | 1);
         let data: [u8; 40 * BLOCK] =
             core::array::from_fn(|i| (i * 7 + 3) as u8);
@@ -479,7 +656,7 @@ pub(crate) mod tests {
         for a in edges {
             for b in edges {
                 let mut want = a;
-                multiply(&mut want, &b);
+                by_the_book(&mut want, &b);
                 let mut got = a;
                 fast.multiply(&mut got, &fast.prepare(&b));
                 assert_eq!(got, want, "{a:x?} * {b:x?}");
