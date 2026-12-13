@@ -3,12 +3,12 @@
 //! Four blocks are processed together. Their 64 bytes are spread over
 //! eight 64-bit words, one word per bit position of a byte, so every
 //! step of AES becomes plain boolean and shift operations on whole
-//! words. The S-box is the 113-gate circuit of Boyar and Peralta.
+//! words. The S-box is the 115-gate circuit of Boyar and Peralta.
 //!
 //! There are no lookup tables and no data-dependent branches or
 //! memory accesses, so unlike [`ttable`](super::ttable) this
 //! implementation does not leak key material through cache timing. It
-//! is about half the speed.
+//! is about a fifth slower.
 //!
 //! # Layout
 //!
@@ -16,6 +16,29 @@
 //! chosen bit of that byte of that block. ShiftRows is then a rotation
 //! within each 16-bit row group and MixColumns a rotation of the word
 //! by multiples of 16.
+//!
+//! # ShiftRows is not done
+//!
+//! Written as masks and shifts, ShiftRows was nineteen operations a
+//! word, more for the eight words than the S-box's whole circuit and
+//! half of a round. So the state is left unshifted, as fixslicing has
+//! it (Adomnicai and Peyrin, "Fixslicing AES-like Ciphers", 2021).
+//! After `r` rounds it is `r` ShiftRows short of the real one, and
+//! what else a round does is made to allow for that:
+//!
+//! - SubBytes works on each byte where it lies, and is unchanged.
+//! - AddRoundKey takes round key `r` with ShiftRows undone `r` times,
+//!   which is done once, when the key is expanded.
+//! - MixColumns wants the four bytes of a column, and finds the one
+//!   `k` rows down `k * r` columns along. Fetching it is a rotation
+//!   within the row groups on top of the one between them, and
+//!   nothing at all in every fourth round, since four ShiftRows are
+//!   none.
+//!
+//! The last round has no MixColumns, and after it the state is ten,
+//! twelve or fourteen ShiftRows short: none for twelve, and for the
+//! others two, which is one cheap step. Decryption is the same steps
+//! undone in the reverse order.
 //!
 
 use core::fmt;
@@ -43,7 +66,8 @@ pub(crate) type State = [u64; 8];
 /// [`Aes::new`].
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Aes<const K: usize> {
-    /// Each round key replicated into all four block lanes.
+    /// Each round key replicated into all four block lanes, and
+    /// round `r`'s with ShiftRows undone `r` times.
     keys: [State; MAX_ROUND_KEYS],
     #[zeroize(skip)]
     size: KeySize,
@@ -81,6 +105,13 @@ impl<const K: usize> Aes<K> {
                 }
             }
             *state = pack(&group);
+        }
+        // Round key `r` with ShiftRows undone `r` times, which is the
+        // same as done `4 - r` times; see the module's account.
+        for (r, state) in keys.iter_mut().enumerate() {
+            for _ in 0..(4 - r % 4) % 4 {
+                shift_rows(state);
+            }
         }
 
         Aes { keys, size }
@@ -184,15 +215,22 @@ fn encrypt_state<const R: usize>(
     q: &mut State,
 ) {
     add_round_key(q, &keys[0]);
-    for k in &keys[1..R] {
+    for (r, k) in keys[..R].iter().enumerate().skip(1) {
         sbox(q);
-        shift_rows(q);
-        mix_columns(q);
+        // Which round this is is no secret.
+        match r % 4 {
+            0 => mix_columns::<0>(q),
+            1 => mix_columns::<1>(q),
+            2 => mix_columns::<2>(q),
+            _ => mix_columns::<3>(q),
+        }
         add_round_key(q, k);
     }
     sbox(q);
-    shift_rows(q);
     add_round_key(q, &keys[R]);
+    if R % 4 == 2 {
+        shift_rows_twice(q);
+    }
 }
 
 #[inline(always)]
@@ -200,15 +238,21 @@ fn decrypt_state<const R: usize>(
     keys: &[State; MAX_ROUND_KEYS],
     q: &mut State,
 ) {
-    add_round_key(q, &keys[R]);
-    for k in keys[1..R].iter().rev() {
-        inv_shift_rows(q);
-        inv_sbox(q);
-        add_round_key(q, k);
-        inv_mix_columns(q);
+    if R % 4 == 2 {
+        shift_rows_twice(q);
     }
-    inv_shift_rows(q);
+    add_round_key(q, &keys[R]);
     inv_sbox(q);
+    for (r, k) in keys[..R].iter().enumerate().skip(1).rev() {
+        add_round_key(q, k);
+        match r % 4 {
+            0 => inv_mix_columns::<0>(q),
+            1 => inv_mix_columns::<1>(q),
+            2 => inv_mix_columns::<2>(q),
+            _ => inv_mix_columns::<3>(q),
+        }
+        inv_sbox(q);
+    }
     add_round_key(q, &keys[0]);
 }
 
@@ -219,7 +263,7 @@ fn decrypt_state<const R: usize>(
 pub(crate) fn round(q: &mut State) {
     sbox(q);
     shift_rows(q);
-    mix_columns(q);
+    mix_columns::<0>(q);
 }
 
 /// Packs up to four blocks (`data.len()` a multiple of 16, at most
@@ -316,17 +360,15 @@ fn shift_rows(q: &mut State) {
     }
 }
 
+/// ShiftRows twice, which is its own inverse: rows 1 and 3 turned
+/// round by two columns, and row 2 by four, which is not at all.
 #[inline(always)]
-fn inv_shift_rows(q: &mut State) {
+fn shift_rows_twice(q: &mut State) {
     for x in q.iter_mut() {
         let v = *x;
-        *x = (v & 0x0000_0000_0000_ffff)
-            | ((v & 0x0000_0000_0fff_0000) << 4)
-            | ((v & 0x0000_0000_f000_0000) >> 12)
-            | ((v & 0x0000_00ff_0000_0000) << 8)
-            | ((v & 0x0000_ff00_0000_0000) >> 8)
-            | ((v & 0x000f_0000_0000_0000) << 12)
-            | ((v & 0xfff0_0000_0000_0000) >> 4);
+        *x = (v & 0x0000_ffff_0000_ffff)
+            | ((v & 0xff00_0000_ff00_0000) >> 8)
+            | ((v & 0x00ff_0000_00ff_0000) << 8);
     }
 }
 
@@ -347,34 +389,58 @@ fn xtime(q: &State) -> State {
     ]
 }
 
-/// Brings row `r + n` of each column to row `r`.
+/// The byte `rows` rows down and `columns` columns along, brought to
+/// each byte's place: row `r + rows`, column `c + columns`, to row
+/// `r`, column `c`.
+///
+/// Rows are sixteen bits apart, so the first is a rotation of the
+/// word. Columns are four bits apart within a row's sixteen, and
+/// that rotation has to stay inside the sixteen: the bits that stay
+/// in their row come from one rotation of the word, and the ones
+/// that wrap round the row from another, sixteen bits short of it.
 #[inline(always)]
-fn rows_down(q: &State, n: u32) -> State {
-    let mut r = *q;
-    for r in r.iter_mut() {
-        *r = r.rotate_right(16 * n);
+fn fetch(q: &State, rows: u32, columns: u32) -> State {
+    let columns = columns % 4;
+    let turn = 16 * rows + 4 * columns;
+    // The low bits of each row, which are the ones that do not wrap.
+    let stay =
+        0x0001_0001_0001_0001u64.wrapping_mul((1 << (16 - 4 * columns)) - 1);
+    let mut out = *q;
+    for v in out.iter_mut() {
+        *v = if columns == 0 {
+            v.rotate_right(turn)
+        } else {
+            (v.rotate_right(turn) & stay)
+                | (v.rotate_right((turn + 48) % 64) & !stay)
+        };
     }
-    r
+    out
 }
 
-/// `out = 2a + 3b + c + d` for rows `a, b, c, d` of each column,
-/// arranged as `x(a + b) + b + (c + d)`.
+/// MixColumns on a state `S` ShiftRows short of the real one, modulo
+/// four: `out = 2a + 3b + c + d` for the bytes `a, b, c, d` of each
+/// column, arranged as `x(a + b) + b + (c + d)`.
+///
+/// The byte `k` rows down is `k * S` columns along; see the module's
+/// account. `c + d` is `a + b` from two rows down, so it is fetched
+/// already added.
 #[inline(always)]
-fn mix_columns(q: &mut State) {
-    let b = rows_down(q, 1);
+fn mix_columns<const S: u32>(q: &mut State) {
+    let b = fetch(q, 1, S);
     let mut ab = *q;
     add_round_key(&mut ab, &b);
     let two_ab = xtime(&ab);
-    let cd = rows_down(&ab, 2);
+    let cd = fetch(&ab, 2, 2 * S);
     for i in 0..8 {
         q[i] = two_ab[i] ^ b[i] ^ cd[i];
     }
 }
 
+/// The inverse of [`mix_columns`] for the same `S`:
 /// `out = 14a + 11b + 13c + 9d`, with the multiples formed once on
-/// the unrotated state and then rotated into place.
+/// the state as it lies and then fetched into place.
 #[inline(always)]
-fn inv_mix_columns(q: &mut State) {
+fn inv_mix_columns<const S: u32>(q: &mut State) {
     let q2 = xtime(q);
     let q4 = xtime(&q2);
     let q8 = xtime(&q4);
@@ -388,9 +454,9 @@ fn inv_mix_columns(q: &mut State) {
         c[i] = q8[i] ^ q4[i] ^ q[i];
         d[i] = q8[i] ^ q[i];
     }
-    let b = rows_down(&b, 1);
-    let c = rows_down(&c, 2);
-    let d = rows_down(&d, 3);
+    let b = fetch(&b, 1, S);
+    let c = fetch(&c, 2, 2 * S);
+    let d = fetch(&d, 3, 3 * S);
     for i in 0..8 {
         q[i] = a[i] ^ b[i] ^ c[i] ^ d[i];
     }
@@ -608,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_rows_inverts() {
+    fn shift_rows_moves_the_right_bytes() {
         let mut data = [0u8; GROUP];
         for (i, b) in data.iter_mut().enumerate() {
             *b = i as u8;
@@ -618,7 +684,10 @@ mod tests {
         assert_eq!(shifted[5], 9);
         // Block 2 (bytes 32..48), column 0, row 3 takes column 3: 47.
         assert_eq!(shifted[32 + 3], 32 + 15);
-        assert_eq!(on_bytes(&shifted, inv_shift_rows), data);
+        // Twice is the step of its own, and four times is nothing.
+        let twice = on_bytes(&shifted, shift_rows);
+        assert_eq!(on_bytes(&data, shift_rows_twice), twice);
+        assert_eq!(on_bytes(&twice, shift_rows_twice), data);
     }
 
     #[test]
@@ -626,9 +695,71 @@ mod tests {
         // FIPS 197 section 5.1.3 example column.
         let mut data = [0u8; GROUP];
         data[..4].copy_from_slice(&[0xdb, 0x13, 0x53, 0x45]);
-        let mixed = on_bytes(&data, mix_columns);
+        let mixed = on_bytes(&data, mix_columns::<0>);
         assert_eq!(&mixed[..4], &[0x8e, 0x4d, 0xa1, 0xbc]);
-        assert_eq!(on_bytes(&mixed, inv_mix_columns), data);
+        assert_eq!(on_bytes(&mixed, inv_mix_columns::<0>), data);
+    }
+
+    /// MixColumns on a state some ShiftRows short is MixColumns
+    /// between that many ShiftRows and their undoing, which is what
+    /// leaving ShiftRows out rests on; and its inverse undoes it.
+    #[test]
+    fn mix_columns_allows_for_the_shifts_left_out() {
+        let mut data = [0u8; GROUP];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 73 + 19) as u8;
+        }
+        let shifted = |input: &[u8; GROUP], times: usize| {
+            let mut out = *input;
+            for _ in 0..times {
+                out = on_bytes(&out, shift_rows);
+            }
+            out
+        };
+        type Step = fn(&mut State);
+        let short: [(Step, Step); 4] = [
+            (mix_columns::<0>, inv_mix_columns::<0>),
+            (mix_columns::<1>, inv_mix_columns::<1>),
+            (mix_columns::<2>, inv_mix_columns::<2>),
+            (mix_columns::<3>, inv_mix_columns::<3>),
+        ];
+        for (s, (mix, unmix)) in short.into_iter().enumerate() {
+            let real = on_bytes(&shifted(&data, s), mix_columns::<0>);
+            let want = shifted(&real, 4 - s);
+            let got = on_bytes(&data, mix);
+            assert_eq!(got, want, "{s} short");
+            assert_eq!(on_bytes(&got, unmix), data, "{s} short, undone");
+        }
+    }
+
+    /// Every count of blocks around a group, each block different,
+    /// under each key size, against the table-driven code, which
+    /// shares nothing with this but the key expansion.
+    #[test]
+    fn agrees_with_the_tables() {
+        use crate::cipher::aes::portable::ttable;
+
+        fn check<const K: usize>() {
+            let key: [u8; K] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+            let sliced = Aes::new(&key);
+            let tables = ttable::Aes::new(&key);
+            for count in 0..=9 {
+                let mut blocks = [[0u8; BLOCK_SIZE]; 9];
+                for (i, b) in blocks.as_flattened_mut().iter_mut().enumerate() {
+                    *b = (i * 151 + count * 7 + 3) as u8;
+                }
+                let plain = blocks;
+                let mut want = blocks;
+                tables.encrypt_blocks(&mut want[..count]);
+                sliced.encrypt_blocks(&mut blocks[..count]);
+                assert_eq!(blocks, want, "{K}-byte key, {count} blocks");
+                sliced.decrypt_blocks(&mut blocks[..count]);
+                assert_eq!(blocks, plain, "{K}-byte key, {count} back");
+            }
+        }
+        check::<16>();
+        check::<24>();
+        check::<32>();
     }
 
     fn unhex(s: &str) -> [u8; 32] {
