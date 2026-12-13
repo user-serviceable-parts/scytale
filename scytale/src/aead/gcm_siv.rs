@@ -1080,6 +1080,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// The counter loops add to the counter as one 32-bit number, so
+    /// a carry must go where it should wherever in a group it falls,
+    /// at either width and in the tail after them, and however far up
+    /// the counter it runs.
+    ///
+    /// The counter comes from the tag, which a test cannot choose
+    /// when encrypting, so both directions are entered below that:
+    /// decrypting from a counter given, and the counter alone, which
+    /// is all that encrypting does with one.
+    pub(crate) fn carries(under: &crate::features::Under) {
+        // Past the length that gets the wider table: five runs of
+        // the wider loop, a group of the narrower, a tail and a part
+        // of a block.
+        const N: usize = (5 * 32 + 8 + 5) * BLOCK + 7;
+        let key = Key::from([0x65u8; 16]);
+        let nonce = [0x0du8; NONCE];
+        let aad = [0x71u8; 20];
+        let message: [u8; N] = core::array::from_fn(|i| (i * 5 + 2) as u8);
+
+        let generic = { GcmSiv::<Aes128>::new(Context::portable(), &key) };
+        let siv = GcmSiv::<Aes128>::new(under.ctx(), &key);
+        // The last byte, so that it overflows at every block of the
+        // first three runs, and of the narrower group and the tail.
+        let lasts = (0xa0..=0xffu32).chain(0x53..0x63);
+        // The bytes above it: none that carry, then one, two and all
+        // three, the last of which wraps the counter.
+        for above in [0x1234u32, 0x12ff, 0xffff, 0x00ff_ffff] {
+            for last in lasts.clone() {
+                let field = above << 8 | last;
+                let mut start = [0xc3u8; BLOCK];
+                start[..4].copy_from_slice(&field.to_le_bytes());
+
+                let (mut want, mut got) = (message, message);
+                let (mut a, mut b) = (start, start);
+                let wanted_tag = generic.open(&nonce, &aad, &mut a, &mut want);
+                let tag = siv.open(&nonce, &aad, &mut b, &mut got);
+                assert_eq!(got, want, "plaintext from {field:08x}");
+                assert_eq!(tag, wanted_tag, "tag from {field:08x}");
+
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    target_arch = "riscv64",
+                    target_arch = "x86_64"
+                ))]
+                {
+                    let whole = N - N % BLOCK;
+                    let mut got = message;
+                    let mut counter = start;
+                    let ran = siv.forward(&nonce, |_, native| {
+                        native.counter(&mut counter, &mut got[..whole]);
+                    });
+                    if ran.is_some() {
+                        let (_, cipher) = generic.derive(&nonce);
+                        let mut want = message;
+                        apply(&cipher, &mut start, &mut want[..whole]);
+                        assert_eq!(got, want, "counter from {field:08x}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The same past the length at which a message's hash key gets
     /// the wider table of powers, either side of that length and of
     /// the wider loops' runs, and with additional data short enough

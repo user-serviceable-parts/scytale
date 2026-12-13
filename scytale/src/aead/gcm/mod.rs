@@ -1130,10 +1130,12 @@ pub(crate) mod tests {
         the_engines_agree(under);
         the_engines_agree_on_a_long_nonce(under);
         one_call_matches_pieces(under);
+        the_loops_carry(under);
         the_start_is_the_standards(under);
         crate::aead::gcm_siv::tests::agrees(under);
         crate::aead::gcm_siv::tests::agrees_when_long(under);
         crate::aead::gcm_siv::tests::agrees_when_short(under);
+        crate::aead::gcm_siv::tests::carries(under);
     }
 
     /// A 96-bit nonce starts the message through whichever path the
@@ -1534,6 +1536,59 @@ pub(crate) mod tests {
                     "{at:?}"
                 );
                 assert!(refused[..len].iter().all(|&b| b == 0), "{at:?}");
+            }
+        }
+    }
+
+    /// A group loop makes its counters a byte at a time, and the
+    /// group in which the last byte overflows another way, without
+    /// leaving the loop. That group must be right wherever in it the
+    /// overflow falls, at either width and in the tail after them,
+    /// and however far up the counter the carry then runs.
+    ///
+    /// A message under a 96-bit nonce starts its counter at two, so
+    /// the counter is set by hand here, the same in both engines: it
+    /// is the loops that are being compared, and no nonce of a length
+    /// a test could try reaches the higher bytes.
+    fn the_loops_carry(under: &features::Under) {
+        // Three runs of the wider loop, a group of the narrower, a
+        // tail and a part of a block.
+        const N: usize = (3 * 32 + 8 + 5) * BLOCK + 7;
+        let key = Key::from([0x4du8; 16]);
+        let native = { Gcm::<Aes128>::new(under.ctx(), &key) };
+        let generic = { Gcm::<Aes128>::new(Context::portable(), &key) };
+        let nonce = [0x91u8; 12];
+        let message: [u8; N] = core::array::from_fn(|i| (i * 13 + 1) as u8);
+
+        // The bytes above the last: none that carry, then one, two
+        // and all three, the last of which wraps the counter.
+        for above in [0x1234u32, 0x12ff, 0xffff, 0x00ff_ffff] {
+            // And the last, so that it overflows at every block of
+            // the message.
+            for last in 0x90..=0xffu32 {
+                let field = (above << 8 | last).to_be_bytes();
+                let at = u32::from_be_bytes(field);
+                let seal = |gcm: &Gcm<Aes128>| {
+                    let mut data = message;
+                    let mut e = gcm.encryptor(&nonce).unwrap();
+                    e.aad(b"header").unwrap();
+                    e.core.counter[BLOCK - 4..].copy_from_slice(&field);
+                    e.update(&mut data).unwrap();
+                    (data, e.finalize())
+                };
+                let (want, wanted_tag) = seal(&generic);
+                let (got, tag) = seal(&native);
+                assert_eq!(got, want, "ciphertext from {at:08x}");
+                assert_eq!(tag, wanted_tag, "tag from {at:08x}");
+
+                let mut back = got;
+                let mut d = native.decryptor(&nonce).unwrap();
+                d.aad(b"header").unwrap();
+                d.core.counter[BLOCK - 4..].copy_from_slice(&field);
+                d.update(&mut back).unwrap();
+                assert_eq!(back, message, "plaintext from {at:08x}");
+                d.verify(&tag)
+                    .unwrap_or_else(|e| panic!("from {at:08x}: {e:?}"));
             }
         }
     }

@@ -109,6 +109,7 @@ static BSWAP: At16<[u8; BLOCK]> =
 /// What each register adds to the base counter to make its block,
 /// and after those, in the ninth place, what the base itself moves on
 /// by once a group is made: one group's worth.
+///
 /// # Why these are added a byte at a time
 ///
 /// The counter is the last four bytes of the block, most significant
@@ -120,9 +121,10 @@ static BSWAP: At16<[u8; BLOCK]> =
 ///
 /// The catch is that a byte-wise add does not carry into the byte
 /// above, so it is right only while that last byte does not overflow.
-/// [`Hasher::bulk`] keeps every run short enough that it cannot, and
-/// does the carrying itself between runs, which falls due once in
-/// every 256 blocks.
+/// A group loop keeps count of that byte and makes the one group in
+/// sixteen or thirty-two that would overflow it the long way; see
+/// `counters!`. A tail has no such path, and [`Hasher::tail`] cuts
+/// it where it would carry.
 static OFFSETS: At16<[u8; BLOCK * (GROUP + 1)]> = {
     let mut b = [0u8; BLOCK * (GROUP + 1)];
     let mut i = 0;
@@ -150,8 +152,9 @@ static WIDE_OFFSETS: At16<[u8; 2 * BLOCK * (GROUP + 1)]> = {
 };
 
 /// The same for GCM-SIV, which counts in the first four bytes of the
-/// block read the little-endian way round, so the byte a byte-wise
-/// add must reach is the first of all rather than the last.
+/// block read the little-endian way round. That is a 32-bit number
+/// where a 32-bit add can reach it, so these are added as one and a
+/// carry goes where it should.
 static SIV_OFFSETS: At16<[u8; BLOCK * (GROUP + 1)]> = {
     let mut b = [0u8; BLOCK * (GROUP + 1)];
     let mut i = 0;
@@ -863,9 +866,8 @@ impl Polyval {
     /// produces, in one pass.
     ///
     /// `data` is a whole number of blocks. GCM-SIV counts in the
-    /// first four bytes of the block, the little-endian way round, so
-    /// the byte the loop adds to is the first of all; the runs are cut
-    /// where it would carry, as in GCM.
+    /// first four bytes of the block, the little-endian way round,
+    /// which the loops add to as one number.
     pub(crate) fn bulk(
         &mut self,
         schedule: Schedule<'_>,
@@ -873,74 +875,62 @@ impl Polyval {
         data: &mut [u8],
     ) {
         debug_assert_eq!(data.len() % BLOCK, 0);
-        let mut data = data;
-        while !data.is_empty() {
-            let room = (256 - counter[0] as usize) * BLOCK;
-            let take = data.len().min(room);
-            let (mut rest, after) = data.split_at_mut(take);
-            data = after;
-
-            if let Some(wide) = self.subkey.wide.as_ref() {
-                let groups = rest.len() / WIDE_AGGREGATE_SPAN;
-                if groups > 0 {
-                    let (whole, tail) =
-                        rest.split_at_mut(groups * WIDE_AGGREGATE_SPAN);
-                    // SAFETY: as below, at the wider width, whose
-                    // instructions the wider table is built only
-                    // where the list chose.
-                    unsafe {
-                        siv_wide_decrypt_groups(
-                            schedule.keys(),
-                            schedule.rounds(),
-                            counter.as_ptr(),
-                            whole.as_mut_ptr(),
-                            groups,
-                            self.digest.y.as_mut_ptr(),
-                            wide.0.as_ptr().cast::<u8>(),
-                        );
-                    }
-                    add_counter(
-                        counter,
-                        ByteOrder::Little,
-                        (groups * WIDE_AGGREGATE) as u32,
-                    );
-                    rest = tail;
-                }
-            }
-
-            let groups = rest.len() / SPAN;
+        let mut rest = data;
+        if let Some(wide) = self.subkey.wide.as_ref() {
+            let groups = rest.len() / WIDE_AGGREGATE_SPAN;
             if groups > 0 {
-                let (whole, tail) = rest.split_at_mut(groups * SPAN);
-                // SAFETY: the instructions were confirmed at
-                // construction, the schedule holds `rounds + 1` round
-                // keys, `whole` is `groups` whole groups with at least
-                // one, the powers are the ones this hash built, and
-                // the run was cut so that no counter in it carries.
+                let (whole, tail) =
+                    rest.split_at_mut(groups * WIDE_AGGREGATE_SPAN);
+                // SAFETY: as below, at the wider width, whose
+                // instructions the wider table is built only
+                // where the list chose.
                 unsafe {
-                    siv_decrypt_groups(
+                    siv_wide_decrypt_groups(
                         schedule.keys(),
                         schedule.rounds(),
                         counter.as_ptr(),
                         whole.as_mut_ptr(),
                         groups,
                         self.digest.y.as_mut_ptr(),
-                        self.subkey.powers.0.as_ptr().cast::<u8>(),
+                        wide.0.as_ptr().cast::<u8>(),
                     );
                 }
                 add_counter(
                     counter,
                     ByteOrder::Little,
-                    (groups * GROUP) as u32,
+                    (groups * WIDE_AGGREGATE) as u32,
                 );
                 rest = tail;
             }
+        }
 
-            // Fewer than a group is left, if anything: not enough to
-            // be worth running the two together, so they go in turn.
-            if !rest.is_empty() {
-                siv_counter(Kernel::Aesni, schedule, counter, rest);
-                self.hash(rest);
+        let groups = rest.len() / SPAN;
+        if groups > 0 {
+            let (whole, tail) = rest.split_at_mut(groups * SPAN);
+            // SAFETY: the instructions were confirmed at
+            // construction, the schedule holds `rounds + 1` round
+            // keys, `whole` is `groups` whole groups with at least
+            // one, and the powers are the ones this hash built.
+            unsafe {
+                siv_decrypt_groups(
+                    schedule.keys(),
+                    schedule.rounds(),
+                    counter.as_ptr(),
+                    whole.as_mut_ptr(),
+                    groups,
+                    self.digest.y.as_mut_ptr(),
+                    self.subkey.powers.0.as_ptr().cast::<u8>(),
+                );
             }
+            add_counter(counter, ByteOrder::Little, (groups * GROUP) as u32);
+            rest = tail;
+        }
+
+        // Fewer than a group is left, if anything: not enough to
+        // be worth running the two together, so they go in turn.
+        if !rest.is_empty() {
+            siv_counter(Kernel::Aesni, schedule, counter, rest);
+            self.hash(rest);
         }
     }
 }
@@ -1064,42 +1054,14 @@ pub(crate) fn siv_counter(
     debug_assert_eq!(data.len() % BLOCK, 0);
     let (rk, rounds) = (schedule.keys(), schedule.rounds());
     let wide = kernel == Kernel::Vaes;
-    let mut data = data;
-    while !data.is_empty() {
-        let room = (256 - counter[0] as usize) * BLOCK;
-        let take = data.len().min(room);
-        let (mut rest, after) = data.split_at_mut(take);
-        data = after;
-
-        if wide {
-            let groups = rest.len() / WIDE_SPAN;
-            if groups > 0 {
-                let (whole, tail) = rest.split_at_mut(groups * WIDE_SPAN);
-                // SAFETY: as in `bulk`, at the wider width.
-                unsafe {
-                    siv_wide_counter_groups(
-                        rk,
-                        rounds,
-                        counter.as_ptr(),
-                        whole.as_mut_ptr(),
-                        groups,
-                    );
-                }
-                add_counter(
-                    counter,
-                    ByteOrder::Little,
-                    (groups * WIDE_GROUP) as u32,
-                );
-                rest = tail;
-            }
-        }
-
-        let groups = rest.len() / SPAN;
+    let mut rest = data;
+    if wide {
+        let groups = rest.len() / WIDE_SPAN;
         if groups > 0 {
-            let (whole, tail) = rest.split_at_mut(groups * SPAN);
-            // SAFETY: as above, at the narrower width.
+            let (whole, tail) = rest.split_at_mut(groups * WIDE_SPAN);
+            // SAFETY: as in `bulk`, at the wider width.
             unsafe {
-                siv_counter_groups(
+                siv_wide_counter_groups(
                     rk,
                     rounds,
                     counter.as_ptr(),
@@ -1107,24 +1069,45 @@ pub(crate) fn siv_counter(
                     groups,
                 );
             }
-            add_counter(counter, ByteOrder::Little, (groups * GROUP) as u32);
+            add_counter(
+                counter,
+                ByteOrder::Little,
+                (groups * WIDE_GROUP) as u32,
+            );
             rest = tail;
         }
+    }
 
-        if !rest.is_empty() {
-            let blocks = rest.len() / BLOCK;
-            // SAFETY: as above, and `blocks` is 1 to 7, which indexes
-            // the table, with `rest` exactly that many blocks.
-            unsafe {
-                SIV_TAILS[blocks - 1](
-                    rk,
-                    rounds,
-                    counter.as_ptr(),
-                    rest.as_mut_ptr(),
-                );
-            }
-            add_counter(counter, ByteOrder::Little, blocks as u32);
+    let groups = rest.len() / SPAN;
+    if groups > 0 {
+        let (whole, tail) = rest.split_at_mut(groups * SPAN);
+        // SAFETY: as above, at the narrower width.
+        unsafe {
+            siv_counter_groups(
+                rk,
+                rounds,
+                counter.as_ptr(),
+                whole.as_mut_ptr(),
+                groups,
+            );
         }
+        add_counter(counter, ByteOrder::Little, (groups * GROUP) as u32);
+        rest = tail;
+    }
+
+    if !rest.is_empty() {
+        let blocks = rest.len() / BLOCK;
+        // SAFETY: as above, and `blocks` is 1 to 7, which indexes
+        // the table, with `rest` exactly that many blocks.
+        unsafe {
+            SIV_TAILS[blocks - 1](
+                rk,
+                rounds,
+                counter.as_ptr(),
+                rest.as_mut_ptr(),
+            );
+        }
+        add_counter(counter, ByteOrder::Little, blocks as u32);
     }
 }
 
@@ -1175,71 +1158,31 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hasher<'a, C> {
             // plaintext and the tag taken over nothing.
             unreachable!("the cipher changed under the mode");
         };
-        // The loops add to the last byte of the block and do not
-        // carry out of it, so a run stops where that byte would
-        // overflow and the carrying is done here, in full. It falls
-        // due once in every 256 blocks.
-        //
-        // Within a run: the widest loop this processor has, then the
-        // narrower one for what a group of that width could not
-        // cover, then the odd blocks. Each leaves the running hash
-        // finished with what it took.
+        // The widest loop this processor has, then the narrower one
+        // for what a group of that width could not cover, then the
+        // odd blocks. Each leaves the running hash finished with
+        // what it took.
         let wide = self
             .engine
             .subkey
             .wide
             .as_ref()
             .map(|w| w.0.as_ptr().cast::<u8>());
-        let mut data = data;
-        while !data.is_empty() {
-            let room = (256 - counter[BLOCK - 1] as usize) * BLOCK;
-            let take = data.len().min(room);
-            let (mut rest, after) = data.split_at_mut(take);
-            data = after;
-
-            if let Some(powers) = wide {
-                let groups = rest.len() / WIDE_AGGREGATE_SPAN;
-                if groups > 0 {
-                    let (whole, tail) =
-                        rest.split_at_mut(groups * WIDE_AGGREGATE_SPAN);
-                    let run = match direction {
-                        Direction::Encrypt => wide_encrypt_groups,
-                        Direction::Decrypt => wide_decrypt_groups,
-                    };
-                    // SAFETY: the instructions were confirmed at
-                    // construction, the schedule holds `rounds + 1`
-                    // round keys, `whole` is `groups` whole groups
-                    // with at least one, the powers are the ones this
-                    // engine built for that width, and the run was
-                    // cut so that no counter in it carries.
-                    unsafe {
-                        run(
-                            schedule.keys(),
-                            schedule.rounds(),
-                            counter.as_ptr(),
-                            whole.as_mut_ptr(),
-                            groups,
-                            self.digest.y.as_mut_ptr(),
-                            powers,
-                        );
-                    }
-                    add_counter(
-                        counter,
-                        ByteOrder::Big,
-                        (groups * WIDE_AGGREGATE) as u32,
-                    );
-                    rest = tail;
-                }
-            }
-
-            let groups = rest.len() / SPAN;
+        let mut rest = data;
+        if let Some(powers) = wide {
+            let groups = rest.len() / WIDE_AGGREGATE_SPAN;
             if groups > 0 {
-                let (whole, tail) = rest.split_at_mut(groups * SPAN);
+                let (whole, tail) =
+                    rest.split_at_mut(groups * WIDE_AGGREGATE_SPAN);
                 let run = match direction {
-                    Direction::Encrypt => encrypt_groups,
-                    Direction::Decrypt => decrypt_groups,
+                    Direction::Encrypt => wide_encrypt_groups,
+                    Direction::Decrypt => wide_decrypt_groups,
                 };
-                // SAFETY: as above, at the narrower width.
+                // SAFETY: the instructions were confirmed at
+                // construction, the schedule holds `rounds + 1`
+                // round keys, `whole` is `groups` whole groups
+                // with at least one, and the powers are the ones
+                // this engine built for that width.
                 unsafe {
                     run(
                         schedule.keys(),
@@ -1248,15 +1191,42 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hasher<'a, C> {
                         whole.as_mut_ptr(),
                         groups,
                         self.digest.y.as_mut_ptr(),
-                        self.engine.subkey.powers.0.as_ptr().cast::<u8>(),
+                        powers,
                     );
                 }
-                add_counter(counter, ByteOrder::Big, (groups * GROUP) as u32);
+                add_counter(
+                    counter,
+                    ByteOrder::Big,
+                    (groups * WIDE_AGGREGATE) as u32,
+                );
                 rest = tail;
             }
-
-            self.tail(schedule, counter, direction, rest);
         }
+
+        let groups = rest.len() / SPAN;
+        if groups > 0 {
+            let (whole, tail) = rest.split_at_mut(groups * SPAN);
+            let run = match direction {
+                Direction::Encrypt => encrypt_groups,
+                Direction::Decrypt => decrypt_groups,
+            };
+            // SAFETY: as above, at the narrower width.
+            unsafe {
+                run(
+                    schedule.keys(),
+                    schedule.rounds(),
+                    counter.as_ptr(),
+                    whole.as_mut_ptr(),
+                    groups,
+                    self.digest.y.as_mut_ptr(),
+                    self.engine.subkey.powers.0.as_ptr().cast::<u8>(),
+                );
+            }
+            add_counter(counter, ByteOrder::Big, (groups * GROUP) as u32);
+            rest = tail;
+        }
+
+        self.tail(schedule, counter, direction, rest);
     }
 
     /// Fewer than a group of blocks: not enough to be worth running
@@ -1271,25 +1241,37 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hasher<'a, C> {
         // Fewer than a group is left, if anything. There is not
         // enough of it to be worth interleaving, so it goes through
         // one pass of exactly its width and is hashed either side.
-        if !rest.is_empty() {
-            let blocks = rest.len() / BLOCK;
-            if direction == Direction::Decrypt {
-                self.hash(rest);
-            }
+        if rest.is_empty() {
+            return;
+        }
+        if direction == Direction::Decrypt {
+            self.hash(rest);
+        }
+        // The bodies add to the last byte of the block and do not
+        // carry out of it, so the blocks stop where that byte would
+        // overflow and the carrying is done here, in full: twice
+        // round at most, and once unless the tail lies across it.
+        let mut left = &mut *rest;
+        while !left.is_empty() {
+            let room = 256 - counter[BLOCK - 1] as usize;
+            let blocks = (left.len() / BLOCK).min(room);
+            let (now, after) = left.split_at_mut(blocks * BLOCK);
             // SAFETY: as above, and `blocks` is 1 to 7, which indexes
-            // the table, with `rest` exactly that many blocks.
+            // the table, with `now` exactly that many blocks, none
+            // of whose counters carries.
             unsafe {
                 TAILS[blocks - 1](
                     schedule.keys(),
                     schedule.rounds(),
                     counter.as_ptr(),
-                    rest.as_mut_ptr(),
+                    now.as_mut_ptr(),
                 );
             }
             add_counter(counter, ByteOrder::Big, blocks as u32);
-            if direction == Direction::Encrypt {
-                self.hash(rest);
-            }
+            left = after;
+        }
+        if direction == Direction::Encrypt {
+            self.hash(rest);
         }
     }
 
@@ -1444,11 +1426,96 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hasher<'a, C> {
 // 14 and 15 are the hash's working pair, and between groups 15
 // carries the running hash.
 
-/// The eight counter registers from the base, and the round key they
-/// start with. Leaves the base on the block after the last.
-macro_rules! counters {
-    ($p:literal, $w:literal, $bc:literal) => {
+/// The eight counter registers from the base, which is left on the
+/// block after the last.
+///
+/// `kept` is GCM-SIV's counter, a 32-bit number at the bottom of the
+/// block, and is added to as one.
+///
+/// `reversed` is GCM's, at the top and the other way round, and is
+/// added to a byte at a time while that is right: the register that
+/// brought the counter's address keeps count of its last byte, and
+/// a group that byte would overflow in is made the long way. There
+/// the base and each offset are turned round, which puts the counter
+/// at the bottom, added as 32-bit numbers, and turned back. It comes
+/// once in thirty-two groups, or sixteen at the wider width, and the
+/// loop is not left for it: cut there instead, a run paid some
+/// seventy cycles to stop and start again, a tenth of its rate.
+macro_rules! made {
+    (kept, $p:literal, $w:literal) => {
         concat!(
+            "vpaddd ",
+            $p,
+            "0, ",
+            $p,
+            "9, [rip + {offs} + 0*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "1, ",
+            $p,
+            "9, [rip + {offs} + 1*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "2, ",
+            $p,
+            "9, [rip + {offs} + 2*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "3, ",
+            $p,
+            "9, [rip + {offs} + 3*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "4, ",
+            $p,
+            "9, [rip + {offs} + 4*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "5, ",
+            $p,
+            "9, [rip + {offs} + 5*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "6, ",
+            $p,
+            "9, [rip + {offs} + 6*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "7, ",
+            $p,
+            "9, [rip + {offs} + 7*",
+            $w,
+            "]\n",
+            "vpaddd ",
+            $p,
+            "9, ",
+            $p,
+            "9, [rip + {offs} + 8*",
+            $w,
+            "]\n",
+        )
+    };
+    (reversed, $p:literal, $w:literal) => {
+        concat!(
+            // A register holds a block for every sixteen bytes.
+            "add {counter:l}, ",
+            $w,
+            "/16*8\n",
+            "jc 8f\n",
             "vpaddb ",
             $p,
             "0, ",
@@ -1512,6 +1579,272 @@ macro_rules! counters {
             "9, [rip + {offs} + 8*",
             $w,
             "]\n",
+            "jmp 9f\n",
+            "8:\n",
+            "vpshufb ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "0, [rip + {offs} + 0*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "1, [rip + {offs} + 1*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "2, [rip + {offs} + 2*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "3, [rip + {offs} + 3*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "4, [rip + {offs} + 4*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "5, [rip + {offs} + 5*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "6, [rip + {offs} + 6*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "7, [rip + {offs} + 7*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "8, [rip + {offs} + 8*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "8, ",
+            $p,
+            "8, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "8\n",
+            "vpshufb ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "10\n",
+            "9:\n",
+        )
+    };
+}
+
+/// The base counter's last byte, for `made!` to keep count of, in
+/// the register its address came in: the address is not wanted
+/// again.
+macro_rules! last_byte {
+    (kept) => {
+        ""
+    };
+    (reversed) => {
+        "movzx {counter:e}, byte ptr [{counter} + 15]\n"
+    };
+}
+
+/// The eight counter registers from the base, and the round key they
+/// start with. Leaves the base on the block after the last.
+macro_rules! counters {
+    ($rev:ident, $p:literal, $w:literal, $bc:literal) => {
+        concat!(
+            made!($rev, $p, $w),
             $bc,
             " ",
             $p,
@@ -2106,7 +2439,7 @@ macro_rules! fold_lanes {
 /// Loads the base counter and the running hash, and points the table
 /// of powers at the one the first step of a group meets.
 macro_rules! prologue {
-    ($p:literal, $top:literal, $bc:literal) => {
+    ($p:literal, $top:literal, $bc:literal, $rev:ident) => {
         concat!(
             $bc,
             " ",
@@ -2116,6 +2449,7 @@ macro_rules! prologue {
             " ",
             $p,
             "9, [{counter}]\n",
+            last_byte!($rev),
             "vmovdqu xmm15, [{y}]\n",
             "vpshufd xmm15, xmm15, 0x4e\n",
             "add {pw}, ",
@@ -2125,12 +2459,8 @@ macro_rules! prologue {
     };
 }
 
-/// Hands the counter and the running hash back the way they arrived.
-/// At the wider width every lane of the base holds the same counter,
-/// so the low one is the block after the last either way.
 /// Hands the running hash back the way it arrived. The counter is
-/// the caller's to move on, since it is the caller that cut the run
-/// where the byte-wise add would have carried.
+/// the caller's to move on, which knows how many blocks went.
 macro_rules! epilogue {
     () => {
         concat!("vpshufd xmm15, xmm15, 0x4e\n", "vmovdqu [{y}], xmm15\n",)
@@ -2269,12 +2599,15 @@ hash_run!(
 /// data.
 ///
 /// Advancing the counter is left to the caller, which knows the
-/// width.
+/// width. `$add` is how the offsets are added: a byte at a time for
+/// GCM, whose caller cuts the tail where that would carry, and as
+/// 32-bit numbers for GCM-SIV, where that is how the counter lies.
 macro_rules! tail {
     ($name:ident, [$(($r:literal, $off:literal)),+]) => {
-        tail!($name, OFFSETS, [$(($r, $off)),+]);
+        tail!($name, "vpaddb", OFFSETS, [$(($r, $off)),+]);
     };
-    ($name:ident, $offs:ident, [$(($r:literal, $off:literal)),+]) => {
+    ($name:ident, $add:literal, $offs:ident,
+     [$(($r:literal, $off:literal)),+]) => {
         /// # Safety
         /// Requires AES-NI and SSSE3; `rk` must point at `rounds + 1`
         /// round keys, `counter` at a block, and `data` at the blocks
@@ -2289,7 +2622,7 @@ macro_rules! tail {
                 core::arch::asm!(
                     "vmovdqu xmm9, [{counter}]",
                     $(concat!(
-                        "vpaddb ", $r, ", xmm9, [rip + {offs} + ",
+                        $add, " ", $r, ", xmm9, [rip + {offs} + ",
                         $off, "]"),)+
                     "vmovdqu xmm8, [{rk}]",
                     $(concat!("vpxor ", $r, ", ", $r, ", xmm8"),)+
@@ -2518,15 +2851,22 @@ unsafe fn close_hash(
     }
 }
 
-tail!(siv_tail1, SIV_OFFSETS, [("xmm0", "0")]);
-tail!(siv_tail2, SIV_OFFSETS, [("xmm0", "0"), ("xmm1", "16")]);
+tail!(siv_tail1, "vpaddd", SIV_OFFSETS, [("xmm0", "0")]);
+tail!(
+    siv_tail2,
+    "vpaddd",
+    SIV_OFFSETS,
+    [("xmm0", "0"), ("xmm1", "16")]
+);
 tail!(
     siv_tail3,
+    "vpaddd",
     SIV_OFFSETS,
     [("xmm0", "0"), ("xmm1", "16"), ("xmm2", "32")]
 );
 tail!(
     siv_tail4,
+    "vpaddd",
     SIV_OFFSETS,
     [
         ("xmm0", "0"),
@@ -2537,6 +2877,7 @@ tail!(
 );
 tail!(
     siv_tail5,
+    "vpaddd",
     SIV_OFFSETS,
     [
         ("xmm0", "0"),
@@ -2548,6 +2889,7 @@ tail!(
 );
 tail!(
     siv_tail6,
+    "vpaddd",
     SIV_OFFSETS,
     [
         ("xmm0", "0"),
@@ -2560,6 +2902,7 @@ tail!(
 );
 tail!(
     siv_tail7,
+    "vpaddd",
     SIV_OFFSETS,
     [
         ("xmm0", "0"),
@@ -2589,7 +2932,7 @@ macro_rules! passes {
      $bc:literal, $rev:ident) => {
         concat!(
             ghash_first!($p, $w, $s, $rev),
-            counters!($p, $w, $bc),
+            counters!($rev, $p, $w, $bc),
             rounds_and_hash!("2", $p, $w, $s, $bc, $rev),
             rounds!("4", "{nr}", $p, $bc),
             finish_group!($p, $w, $span, $bc),
@@ -2600,7 +2943,7 @@ macro_rules! passes {
         concat!(
             passes!(single, $p, $w, $s, $span, $bc, $rev),
             ghash_next!($p, $w, $s, $rev),
-            counters!($p, $w, $bc),
+            counters!($rev, $p, $w, $bc),
             rounds_and_hash!("2", $p, $w, $s, $bc, $rev),
             rounds!("4", "{nr}", $p, $bc),
             finish_group!($p, $w, $span, $bc),
@@ -2611,9 +2954,10 @@ macro_rules! passes {
 /// The same groups with nothing hashed beside them, for the first
 /// run of an encryption, which has no ciphertext behind it yet.
 macro_rules! cipher_only {
-    (@one, $p:literal, $w:literal, $span:literal, $bc:literal) => {
+    (@one, $p:literal, $w:literal, $span:literal, $bc:literal,
+     $rev:ident) => {
         concat!(
-            counters!($p, $w, $bc),
+            counters!($rev, $p, $w, $bc),
             "mov {n}, {nr}\n",
             "add {n}, 7\n",
             "5:\n",
@@ -2623,13 +2967,15 @@ macro_rules! cipher_only {
             finish_group!($p, $w, $span, $bc),
         )
     };
-    (single, $p:literal, $w:literal, $span:literal, $bc:literal) => {
-        cipher_only!(@one, $p, $w, $span, $bc)
+    (single, $p:literal, $w:literal, $span:literal, $bc:literal,
+     $rev:ident) => {
+        cipher_only!(@one, $p, $w, $span, $bc, $rev)
     };
-    (double, $p:literal, $w:literal, $span:literal, $bc:literal) => {
+    (double, $p:literal, $w:literal, $span:literal, $bc:literal,
+     $rev:ident) => {
         concat!(
-            cipher_only!(@one, $p, $w, $span, $bc),
-            cipher_only!(@one, $p, $w, $span, $bc),
+            cipher_only!(@one, $p, $w, $span, $bc, $rev),
+            cipher_only!(@one, $p, $w, $span, $bc, $rev),
         )
     };
 }
@@ -2645,8 +2991,7 @@ macro_rules! counter_groups {
         /// Requires the instructions [`NARROW`] asks for. `rk`
         /// must point at `rounds + 1` round keys and `counter` at a
         /// block; `data` must be `groups` groups of writable bytes
-        /// with `groups >= 1`. The counter is left to the caller,
-        /// which cut the run so that the byte-wise add cannot carry.
+        /// with `groups >= 1`. The counter is left to the caller.
         unsafe fn $name(
             rk: *const u32,
             rounds: usize,
@@ -2658,7 +3003,7 @@ macro_rules! counter_groups {
                 core::arch::asm!(
                     concat!($bc, " ", $p, "9, [{counter}]"),
                     "3:",
-                    cipher_only!(single, $p, $w, $span, $bc),
+                    cipher_only!(single, $p, $w, $span, $bc, kept),
                     "dec {groups}",
                     "jnz 3b",
                     $zero,
@@ -2721,8 +3066,7 @@ macro_rules! immediate_groups {
         /// block. `data` must be `runs` runs of writable bytes with
         /// `runs >= 1`. `y` is the running hash and `powers` the
         /// prepared powers of the subkey this width wants. The
-        /// counter is left to the caller, which cut the run so that
-        /// the byte-wise add in it cannot carry.
+        /// counter is left to the caller.
         unsafe fn $name(
             rk: *const u32,
             rounds: usize,
@@ -2734,7 +3078,7 @@ macro_rules! immediate_groups {
         ) {
             unsafe {
                 core::arch::asm!(
-                    prologue!($p, $top, $bc),
+                    prologue!($p, $top, $bc, $rev),
                     "3:",
                     passes!($passes, $p, $w, $s, $span, $bc, $rev),
                     reduce!($fold),
@@ -2745,7 +3089,7 @@ macro_rules! immediate_groups {
                     $zero,
                     rk = in(reg) rk,
                     nr = in(reg) rounds - 8,
-                    counter = in(reg) counter,
+                    counter = inout(reg) counter => _,
                     data = inout(reg) data => _,
                     hash = inout(reg) data => _,
                     groups = inout(reg) groups => _,
@@ -2799,8 +3143,8 @@ macro_rules! lagging_groups {
         ) {
             unsafe {
                 core::arch::asm!(
-                    prologue!($p, $top, $bc),
-                    cipher_only!($passes, $p, $w, $span, $bc),
+                    prologue!($p, $top, $bc, $rev),
+                    cipher_only!($passes, $p, $w, $span, $bc, $rev),
                     "dec {groups}",
                     "jz 6f",
                     "3:",
@@ -2818,7 +3162,7 @@ macro_rules! lagging_groups {
                     $zero,
                     rk = in(reg) rk,
                     nr = in(reg) rounds - 8,
-                    counter = in(reg) counter,
+                    counter = inout(reg) counter => _,
                     data = inout(reg) data => _,
                     hash = inout(reg) data => _,
                     groups = inout(reg) groups => _,
