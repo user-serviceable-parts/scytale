@@ -21,9 +21,9 @@
 //!
 //! Failing that, the counter loop and the hash run in turn, the hash
 //! still taking whole groups of blocks at once where the architecture
-//! offers a way. Failing even a carry-less multiply, it walks 128
-//! bits per block, which leaks nothing but is slow enough to dominate
-//! everything else here; on such a processor
+//! offers a way. Failing even a carry-less multiply, the hash is
+//! made of integer multiplies over masked operands, which is tens of
+//! times slower; on such a processor
 //! [`ChaCha20Poly1305`](super::ChaCha20Poly1305) is the faster
 //! implementation.
 //!

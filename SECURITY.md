@@ -62,7 +62,7 @@ excluded.
 | ChaCha20, all | add-rotate-xor only | no tables, no data-dependent branches, on every backend |
 | HChaCha20, XChaCha20 | `cipher/chacha20/portable.rs`, over ChaCha20 | the same rounds; the subkey is wiped with the message |
 | AEGIS round | the AES round of the same instructions on each architecture, else `cipher/aes/portable/bitsliced.rs` | as AES; the table-driven round only where the context grants `Isolated` |
-| GHASH, portable | 128 masked shift-and-add steps per block | no tables; slow on purpose |
+| GHASH, portable | `aead/ghash/mod.rs`: integer multiplies over masked operands, as BearSSL's `ghash_ctmul64` | no tables and no branches; constant time where the processor's integer multiply is, see "Integer multiplication" below |
 | GHASH, accelerated | `pclmulqdq`, `pmull`, Zvbc/Zbc/Zvkg | carry-less multiply instructions are data-independent |
 | POLYVAL (GCM-SIV) | over the GHASH multiply | same |
 | Poly1305, portable and x86-64 | limb arithmetic, final reduction chosen by mask | no branch or index on key or message |
@@ -146,6 +146,22 @@ assembly is immune to this by construction. There is no
 dudect-style or Valgrind-taint timing test in the test suite. If
 you need a guarantee against a particular compiler, audit the
 generated code.
+
+**Integer multiplication.** The portable code multiplies secret
+integers: GHASH and POLYVAL, Poly1305, the Montgomery and limb
+arithmetic under RSA and the elliptic curves, ML-KEM and ML-DSA.
+Each is a fixed sequence of instructions, and takes a fixed time
+only where the target's multiply does. On most processors a multiply
+is one instruction whose time does not depend on its operands. On a
+32-bit target a 64-bit product is a short run of narrower multiplies,
+and is as good as they are. Where the target has no multiplier the
+compiler calls a library routine, which promises nothing. And some
+small or old cores have a multiplier that stops early when an
+operand is small: the ARM7TDMI is one, and the Cortex-M3 is another
+for a product of 64 bits. On such a target none of the code named
+here is constant time, and nothing in the crate detects that. Where
+the processor has a carry-less multiply, GHASH and POLYVAL use it
+and do not depend on any of this.
 
 **Memory access granularity.** Where a table is scanned whole, the
 scan touches every cache line of it, so an attacker seeing cache
@@ -391,6 +407,8 @@ and this is what it promises about them.
   system stops their use elsewhere.
 - **Compiler-introduced timing leaks** in the portable code, as
   above.
+- **A multiply whose time depends on its operands**, on the targets
+  that have one or that have no multiplier at all, as above.
 - **Physical attacks**: power, EM, fault injection, cold boot,
   probing, as above.
 - **Speculative-execution side channels** and any other channel the

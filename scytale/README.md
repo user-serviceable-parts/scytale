@@ -447,7 +447,8 @@ under qemu instead -- at two vector lengths, which is more than one
 machine would give, but it is emulation and not silicon.
 
 GHASH is the hash inside GCM, GCM-SIV and XPN. Without a carry-less
-multiply instruction it costs more than the cipher does. SHA-224 and
+multiply instruction it is made of integer multiplies, and costs
+tens of times what it does with one. SHA-224 and
 SHA-384 and the SHA-512/t pair use the SHA-256 and SHA-512 code, so
 whatever accelerates those accelerates them. x86-64 has no SHA-512
 instruction in common use, so there SHA-512 does its message schedule
