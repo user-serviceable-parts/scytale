@@ -68,9 +68,10 @@ const WIDE_SPAN: usize = WIDE_GROUP * BLOCK;
 ///
 /// The catch is that a byte-wise add does not carry into the byte
 /// above, so it is right only while that last byte does not overflow.
-/// [`Engine::xor_counter_blocks`] keeps every run short enough that
-/// it cannot, and does the carrying itself between runs, which falls
-/// due once in every 256 blocks.
+/// A group loop keeps count of that byte and makes the one group in
+/// sixteen or thirty-two that would overflow it the long way; see
+/// `counters!`. A tail has no such path, and
+/// [`Engine::xor_counter_blocks`] cuts it where it would carry.
 static OFFSETS: At16<[u8; BLOCK * (REGISTERS + 1)]> = {
     let mut b = [0u8; BLOCK * (REGISTERS + 1)];
     let mut i = 0;
@@ -96,6 +97,12 @@ static WIDE_OFFSETS: At16<[u8; 2 * BLOCK * (REGISTERS + 1)]> = {
     b[2 * BLOCK * REGISTERS + 2 * BLOCK - 1] = WIDE_GROUP as u8;
     At16(b)
 };
+
+/// The order of a block's bytes turned round, which puts the counter
+/// at the bottom, least significant byte first, where a 32-bit add
+/// can reach it; and applied again, puts everything back.
+static REVERSE: At16<[u8; BLOCK]> =
+    At16([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
 
 /// Counter mode's loop, and how to reach the key it runs under.
 pub(crate) struct Engine<C> {
@@ -167,53 +174,20 @@ impl<C: BlockCipher> Engine<C> {
         };
         let (rk, rounds) = (schedule.keys(), schedule.rounds());
 
-        let mut data = data;
-        while !data.is_empty() {
-            // The loops add to the last byte of the block and do not
-            // carry out of it, so a run stops where that byte would
-            // overflow and the carrying is done here, in full. It
-            // falls due once in every 256 blocks.
-            let room = (256 - counter[BLOCK - 1] as usize) * BLOCK;
-            let take = data.len().min(room);
-            let (mut rest, after) = data.split_at_mut(take);
-            data = after;
-
-            // The widest loop this processor has, then the narrower
-            // one for what a group of that width could not cover,
-            // then the odd blocks.
-            if self.wide {
-                let groups = rest.len() / WIDE_SPAN;
-                if groups > 0 {
-                    let (whole, tail) = rest.split_at_mut(groups * WIDE_SPAN);
-                    // SAFETY: the instructions were confirmed when
-                    // the mode was built, the schedule holds
-                    // `rounds + 1` round keys, `whole` is `groups`
-                    // whole groups with at least one, and the run was
-                    // cut so that no counter in it carries.
-                    unsafe {
-                        wide_groups(
-                            rk,
-                            rounds,
-                            counter.as_ptr(),
-                            whole.as_mut_ptr(),
-                            groups,
-                        );
-                    }
-                    add_counter(
-                        counter,
-                        ByteOrder::Big,
-                        (groups * WIDE_GROUP) as u32,
-                    );
-                    rest = tail;
-                }
-            }
-
-            let groups = rest.len() / SPAN;
+        // The widest loop this processor has, then the narrower one
+        // for what a group of that width could not cover, then the
+        // odd blocks.
+        let mut rest = data;
+        if self.wide {
+            let groups = rest.len() / WIDE_SPAN;
             if groups > 0 {
-                let (whole, tail) = rest.split_at_mut(groups * SPAN);
-                // SAFETY: as above, at the narrower width.
+                let (whole, tail) = rest.split_at_mut(groups * WIDE_SPAN);
+                // SAFETY: the instructions were confirmed when the
+                // mode was built, the schedule holds `rounds + 1`
+                // round keys, and `whole` is `groups` whole groups
+                // with at least one.
                 unsafe {
-                    narrow_groups(
+                    wide_groups(
                         rk,
                         rounds,
                         counter.as_ptr(),
@@ -221,28 +195,55 @@ impl<C: BlockCipher> Engine<C> {
                         groups,
                     );
                 }
-                add_counter(counter, ByteOrder::Big, (groups * GROUP) as u32);
+                add_counter(
+                    counter,
+                    ByteOrder::Big,
+                    (groups * WIDE_GROUP) as u32,
+                );
                 rest = tail;
             }
+        }
 
-            // At most seven blocks are left, each width with a body
-            // of its own, so a short message costs one pass and not a
-            // group.
-            if !rest.is_empty() {
-                let blocks = rest.len() / BLOCK;
-                // SAFETY: as above, and `blocks` is 1 to 7, which
-                // indexes the table, with `rest` exactly that many
-                // blocks.
-                unsafe {
-                    TAILS[blocks - 1](
-                        rk,
-                        rounds,
-                        counter.as_ptr(),
-                        rest.as_mut_ptr(),
-                    );
-                }
-                add_counter(counter, ByteOrder::Big, blocks as u32);
+        let groups = rest.len() / SPAN;
+        if groups > 0 {
+            let (whole, tail) = rest.split_at_mut(groups * SPAN);
+            // SAFETY: as above, at the narrower width.
+            unsafe {
+                narrow_groups(
+                    rk,
+                    rounds,
+                    counter.as_ptr(),
+                    whole.as_mut_ptr(),
+                    groups,
+                );
             }
+            add_counter(counter, ByteOrder::Big, (groups * GROUP) as u32);
+            rest = tail;
+        }
+
+        // At most seven blocks are left, each count with a body of
+        // its own, so a short message costs one pass and not a group.
+        // Those bodies add to the last byte of the block and do not
+        // carry out of it, so the blocks stop where that byte would
+        // overflow and the carrying is done here, in full: twice
+        // round at most, and once unless the tail lies across it.
+        while !rest.is_empty() {
+            let room = 256 - counter[BLOCK - 1] as usize;
+            let blocks = (rest.len() / BLOCK).min(room);
+            let (now, after) = rest.split_at_mut(blocks * BLOCK);
+            // SAFETY: as above, and `blocks` is 1 to 7, which indexes
+            // the table, with `now` exactly that many blocks, none
+            // of whose counters carries.
+            unsafe {
+                TAILS[blocks - 1](
+                    rk,
+                    rounds,
+                    counter.as_ptr(),
+                    now.as_mut_ptr(),
+                );
+            }
+            add_counter(counter, ByteOrder::Big, blocks as u32);
+            rest = after;
         }
     }
 }
@@ -254,15 +255,31 @@ impl<C: BlockCipher> Engine<C> {
 // means broadcasting it into both halves.
 //
 // Blocks live in registers 0 to 7 and round keys stream through 8; 9
-// holds the base counter and 10 the byte reversal. Everything is in
-// the VEX encoding, which takes three operands, so no instruction has
-// to destroy an input that is still wanted and no copies are needed.
+// holds the base counter, and 10 the byte reversal for the one group
+// in many that wants it. Everything is in the VEX encoding, which
+// takes three operands, so no instruction has to destroy an input
+// that is still wanted and no copies are needed.
 
 /// The eight counter registers from the base, and the round key they
 /// start with. Leaves the base on the block after the last.
+///
+/// The counters are made a byte at a time while that is right: the
+/// register that brought the counter's address keeps count of its
+/// last byte, and a group that byte would overflow in is made the
+/// long way. There the base and each offset are turned round, which
+/// puts the counter at the bottom, added as 32-bit numbers, and
+/// turned back. It comes once in thirty-two groups, or sixteen at the
+/// wider width, and the loop is not left for it: cut there instead, a
+/// run paid some seventy cycles to stop and start again, a tenth of
+/// its rate.
 macro_rules! counters {
     ($p:literal, $w:literal, $bc:literal) => {
         concat!(
+            // A register holds a block for every sixteen bytes.
+            "add {counter:l}, ",
+            $w,
+            "/16*8\n",
+            "jc 8f\n",
             "vpaddb ",
             $p,
             "0, ",
@@ -326,6 +343,254 @@ macro_rules! counters {
             "9, [rip + {offs} + 8*",
             $w,
             "]\n",
+            "jmp 9f\n",
+            "8:\n",
+            $bc,
+            " ",
+            $p,
+            "10, [rip + {reverse}]\n",
+            "vpshufb ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "0, [rip + {offs} + 0*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "0, ",
+            $p,
+            "0, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "1, [rip + {offs} + 1*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "1, ",
+            $p,
+            "1, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "2, [rip + {offs} + 2*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "2, ",
+            $p,
+            "2, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "3, [rip + {offs} + 3*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "3, ",
+            $p,
+            "3, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "4, [rip + {offs} + 4*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "4, ",
+            $p,
+            "4, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "5, [rip + {offs} + 5*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "5, ",
+            $p,
+            "5, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "6, [rip + {offs} + 6*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "6, ",
+            $p,
+            "6, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "7, [rip + {offs} + 7*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "9\n",
+            "vpshufb ",
+            $p,
+            "7, ",
+            $p,
+            "7, ",
+            $p,
+            "10\n",
+            "vmovdqu ",
+            $p,
+            "8, [rip + {offs} + 8*",
+            $w,
+            "]\n",
+            "vpshufb ",
+            $p,
+            "8, ",
+            $p,
+            "8, ",
+            $p,
+            "10\n",
+            "vpaddd ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "8\n",
+            "vpshufb ",
+            $p,
+            "9, ",
+            $p,
+            "9, ",
+            $p,
+            "10\n",
+            "9:\n",
             $bc,
             " ",
             $p,
@@ -659,6 +924,10 @@ macro_rules! groups {
                     // every lane holds the same one and the offsets
                     // make the pair.
                     concat!($bc, " ", $p, "9, [{counter}]"),
+                    // The address is not wanted again, and its
+                    // register keeps count of the counter's last
+                    // byte.
+                    "movzx {counter:e}, byte ptr [{counter} + 15]",
                     "3:",
                     counters!($p, $w, $bc),
                     rounds!("2", $p, $bc),
@@ -668,16 +937,17 @@ macro_rules! groups {
                     $zero,
                     rk = in(reg) rk,
                     nr = in(reg) rounds - 1,
-                    counter = in(reg) counter,
+                    counter = inout(reg) counter => _,
                     data = inout(reg) data => _,
                     groups = inout(reg) groups => _,
                     k = out(reg) _,
                     n = out(reg) _,
                     offs = sym $offs,
+                    reverse = sym REVERSE,
                     out("ymm0") _, out("ymm1") _, out("ymm2") _,
                     out("ymm3") _, out("ymm4") _, out("ymm5") _,
                     out("ymm6") _, out("ymm7") _, out("ymm8") _,
-                    out("ymm9") _,
+                    out("ymm9") _, out("ymm10") _,
                     options(nostack),
                 );
             }

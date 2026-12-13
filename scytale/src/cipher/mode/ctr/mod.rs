@@ -618,16 +618,56 @@ pub(crate) mod tests {
             ctr.encrypt(&start, &mut got[..n]);
             assert_eq!(got[..n], want[..n], "{n} bytes");
         }
+        carries(under);
         crate::aead::ccm::tests::kernel(under);
     }
 
+    /// A group loop makes its counters a byte at a time, and the
+    /// group in which the last byte overflows another way, without
+    /// leaving the loop. That group must be right wherever in it the
+    /// overflow falls, at either width and in the tail after them,
+    /// and however far up the counter the carry then runs.
+    fn carries(under: &features::Under) {
+        // Three groups of the wider width, one of the narrower, a
+        // tail and a part of a block.
+        const N: usize = (3 * 16 + 8 + 5) * 16 + 7;
+        let key = [0x3cu8; 16];
+        let aes = { Aes::<16>::new(Context::portable(), &key) };
+        let ctr = Ctr::<Aes128>::new(under.ctx(), &Key::from(key));
+
+        // The bytes above the last: none that carry, then one, two
+        // and all three, the last of which carries out of the four
+        // bytes the loops add to.
+        for above in [0x1234u32, 0x12ff, 0xffff, 0x00ff_ffff] {
+            // And the last, so that it overflows at every block of
+            // the message.
+            for last in 0xc0..=0xffu32 {
+                let mut start = [0x9eu8; 16];
+                start[12..].copy_from_slice(&(above << 8 | last).to_be_bytes());
+
+                let mut want = [0u8; N];
+                let mut counter = start;
+                for chunk in want.chunks_mut(16) {
+                    let mut block = counter;
+                    aes.encrypt_one(&mut block);
+                    chunk.copy_from_slice(&block[..chunk.len()]);
+                    increment(&mut counter);
+                }
+
+                let mut got = [0u8; N];
+                ctr.encrypt(&start, &mut got);
+                assert_eq!(got, want, "counter {above:06x}{last:02x}");
+            }
+        }
+    }
+
     /// The loops add to the last byte of the block without carrying
-    /// out of it, so a message long enough for that byte to overflow
-    /// must be cut where it would, and the carry done in full.
+    /// out of it, so where a message is long enough for that byte to
+    /// overflow, the carry must be done in full another way.
     ///
-    /// Every starting byte is tried, since where the cut falls
-    /// depends on it, and the message is long enough to pass the
-    /// boundary more than once.
+    /// Several starting bytes are tried, since where the overflow
+    /// falls depends on it, and the message is long enough to pass
+    /// the boundary more than once.
     #[test]
     fn crosses_the_low_byte_boundary() {
         // Three times round the 256 blocks that byte counts.
