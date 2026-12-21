@@ -52,7 +52,7 @@
 
 use super::super::ghash;
 use super::{BLOCK, Direction};
-use crate::cipher::mode::ctr::aarch64::TAILS;
+use crate::cipher::mode::ctr::aarch64::{CounterBody, TAILS};
 use crate::cipher::mode::{ByteOrder, add_counter};
 // Re-exported so that GCM-SIV, which runs the same counter
 // under a different byte order, can name one path whatever the
@@ -859,7 +859,8 @@ pub(crate) fn expand(kernel: Kernel, key: &[u8], keys: &mut Forward) -> bool {
 /// Encrypting, GCM-SIV cannot run the two together: the tag covers the
 /// plaintext and the counter comes from the tag, so the hash has to
 /// finish before the cipher starts. This is the cipher on its own for
-/// that case, and for the tail of the other.
+/// that case, and for the tail of the other. What is left after the
+/// whole groups, one to seven blocks, goes through abreast.
 ///
 /// It is simpler than GCM's own counter: that one counts in the last
 /// four bytes, most significant first, and has to reverse the register
@@ -895,21 +896,19 @@ pub(crate) fn siv_counter(
         }
         data = rest;
     }
-    // At most seven blocks are left; one at a time is enough for that.
-    for block in data.chunks_mut(BLOCK) {
-        let mut keystream = *counter;
-        // SAFETY: as above.
+    if !data.is_empty() {
+        let blocks = data.len() / BLOCK;
+        // SAFETY: as above, and `blocks` is 1 to 7, which indexes
+        // the table, with `data` exactly that many blocks.
         unsafe {
-            encrypt_one(
-                schedule.keys(),
-                schedule.rounds(),
-                keystream.as_mut_ptr(),
-            )
-        };
-        for (byte, key) in block.iter_mut().zip(&keystream) {
-            *byte ^= key;
+            SIV_TAILS[blocks - 1](
+                rk,
+                rounds,
+                counter.as_ptr(),
+                data.as_mut_ptr(),
+            );
         }
-        add_counter(counter, ByteOrder::Little, 1);
+        add_counter(counter, ByteOrder::Little, blocks as u32);
     }
 }
 
@@ -1025,18 +1024,115 @@ unsafe fn siv_counter_groups(
     }
 }
 
-/// One block through the cipher, for the tail of GCM-SIV's counter.
+/// Defines a body of GCM-SIV's counter for a fixed number of blocks,
+/// abreast: it makes its counters from `counter`, encrypts them and
+/// XORs them over `data`. Advancing `counter` is left to the caller.
+macro_rules! siv_body {
+    ($name:ident, [$($r:literal),+]) => {
+        /// # Safety
+        /// Requires the AES instructions; `rk` must point at
+        /// `rounds + 1` round keys, `counter` at a block, and `data`
+        /// at the blocks this body handles.
+        #[target_feature(enable = "aes")]
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            counter: *const u8,
+            data: *mut u8,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    "ld1 {{v11.16b}}, [{counter}]",
+                    "mov {p}, {offs}",
+                    $(concat!(
+                        "ld1 {{v12.16b}}, [{p}], #16\n",
+                        "add ", $r, ".4s, v11.4s, v12.4s"),)+
+                    "mov {k}, {rk}",
+                    "mov {n}, {nr}",
+                    "2:",
+                    "ld1 {{v8.16b}}, [{k}], #16",
+                    $(concat!(
+                        "aese ", $r, ".16b, v8.16b\n",
+                        "aesmc ", $r, ".16b, ", $r, ".16b"),)+
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    "ld1 {{v8.16b, v9.16b}}, [{k}]",
+                    $(concat!(
+                        "aese ", $r, ".16b, v8.16b\n",
+                        "eor ", $r, ".16b, ", $r, ".16b, v9.16b"),)+
+                    "mov {p}, {data}",
+                    $(concat!(
+                        "ld1 {{v13.16b}}, [{p}]\n",
+                        "eor ", $r, ".16b, ", $r, ".16b, v13.16b\n",
+                        "st1 {{", $r, ".16b}}, [{p}], #16"),)+
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds - 1,
+                    counter = in(reg) counter,
+                    data = in(reg) data,
+                    offs = in(reg) OFFSETS.0.as_ptr(),
+                    p = out(reg) _,
+                    k = out(reg) _,
+                    n = out(reg) _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    out("v4") _, out("v5") _, out("v6") _, out("v8") _,
+                    out("v9") _, out("v11") _, out("v12") _,
+                    out("v13") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+siv_body!(siv1, ["v0"]);
+siv_body!(siv2, ["v0", "v1"]);
+siv_body!(siv3, ["v0", "v1", "v2"]);
+siv_body!(siv4, ["v0", "v1", "v2", "v3"]);
+siv_body!(siv5, ["v0", "v1", "v2", "v3", "v4"]);
+siv_body!(siv6, ["v0", "v1", "v2", "v3", "v4", "v5"]);
+siv_body!(siv7, ["v0", "v1", "v2", "v3", "v4", "v5", "v6"]);
+
+/// The bodies by block count, so that what is left after the groups
+/// is one call.
+static SIV_TAILS: [CounterBody; 7] = [siv1, siv2, siv3, siv4, siv5, siv6, siv7];
+
+/// One block through the cipher under `schedule`: GCM-SIV's tag, and
+/// the keystream for the last part of a message.
+///
+/// Taken and handed back in registers: both blocks are put together
+/// by the caller, and neither needs to go by way of memory.
+pub(crate) fn encrypt_one(
+    kernel: Kernel,
+    schedule: Schedule<'_>,
+    block: [u8; BLOCK],
+) -> [u8; BLOCK] {
+    debug_assert_eq!(kernel, Kernel::Armv8);
+    let whole = u128::from_le_bytes(block);
+    let (mut low, mut high) = (whole as u64, (whole >> 64) as u64);
+    // SAFETY: the instructions were confirmed at construction, and
+    // the schedule holds `rounds + 1` round keys.
+    unsafe {
+        one_block(schedule.keys(), schedule.rounds(), &mut low, &mut high)
+    };
+    (u128::from(low) | (u128::from(high) << 64)).to_le_bytes()
+}
+
+/// The rounds of [`encrypt_one`], over a block in two words.
 ///
 /// # Safety
 /// Requires the AES instructions; `rk` must point at `rounds + 1`
-/// round keys and `block` at a block.
+/// round keys.
 #[target_feature(enable = "aes")]
-unsafe fn encrypt_one(rk: *const u32, rounds: usize, block: *mut u8) {
+unsafe fn one_block(
+    rk: *const u32,
+    rounds: usize,
+    low: &mut u64,
+    high: &mut u64,
+) {
     unsafe {
         core::arch::asm!(
-            "ldr q0, [{block}]",
-            "mov {k}, {rk}",
-            "mov {n}, {nr}",
+            "fmov d0, {low}",
+            "mov v0.d[1], {high}",
             "2:",
             "ld1 {{v1.16b}}, [{k}], #16",
             "aese v0.16b, v1.16b",
@@ -1046,14 +1142,14 @@ unsafe fn encrypt_one(rk: *const u32, rounds: usize, block: *mut u8) {
             "ld1 {{v1.16b, v2.16b}}, [{k}]",
             "aese v0.16b, v1.16b",
             "eor v0.16b, v0.16b, v2.16b",
-            "str q0, [{block}]",
-            rk = in(reg) rk,
-            nr = in(reg) rounds - 1,
-            block = in(reg) block,
-            k = out(reg) _,
-            n = out(reg) _,
+            "fmov {low}, d0",
+            "mov {high}, v0.d[1]",
+            k = inout(reg) rk => _,
+            n = inout(reg) rounds - 1 => _,
+            low = inout(reg) *low,
+            high = inout(reg) *high,
             out("v0") _, out("v1") _, out("v2") _,
-            options(nostack),
+            options(nostack, readonly),
         );
     }
 }

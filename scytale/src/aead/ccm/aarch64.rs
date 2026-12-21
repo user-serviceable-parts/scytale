@@ -23,17 +23,32 @@
 //! instead, off the chain's path, and the chain then waits for the
 //! rounds and nothing else.
 //!
-//! # Sealing only
+//! # The keystream is a block ahead
 //!
-//! When sealing, the plaintext is the input, so the MAC can take the
-//! whole group before the keystream touches it. When opening it is
-//! the output, and no block of it exists until its own keystream
-//! block has run every round, so there is nothing for the MAC to do
-//! while the keystream runs. Opening therefore keeps the two passes,
-//! where the keystream is already eight wide and the MAC is already
-//! the chaining loop CBC has written out; measurement said a fused
-//! loop one block wide lost more to the narrower keystream than it
-//! won back, which is the trade this width exists to avoid.
+//! When opening, the plaintext the MAC takes is the ciphertext with
+//! its keystream on it, and no block of it exists until its keystream
+//! block has run every round. So the keystream is made a block early:
+//! [`Engine::start`] makes the first beside the message's two other
+//! first blocks, and each pass of the loop uses the block in hand and
+//! makes the next in the same rounds as the MAC block. The one left
+//! over at the end is the keystream for a message's last part of a
+//! block. Opening took two passes before, the keystream eight wide
+//! and then the MAC's chain; the chain sets the pace of both, and one
+//! pass at that pace is the second pass saved.
+//!
+//! Both states are held without their last round key between passes.
+//! Sealing, that key, the first round key and the plaintext are one
+//! key made off the chain's path. Opening, the plaintext is the
+//! keystream on the ciphertext, and the two last round keys cancel:
+//! the chain's first key is the ciphertext, the first round key and
+//! the keystream's state, one exclusive-or after it.
+//!
+//! # Groups when sealing
+//!
+//! Sealing eight blocks or more, the blocks short of a whole number
+//! of groups go first, a block ahead, and the groups after them. The
+//! groups do not keep a block in hand, so a part of a block after
+//! them takes counter mode's own call.
 //!
 //! # Availability
 //!
@@ -50,9 +65,6 @@ use crate::kernel::Kernel;
 
 /// The block the loop works in.
 const BLOCK: usize = 16;
-
-/// Bytes in a group of blocks.
-const SPAN: usize = GROUP * BLOCK;
 
 /// The interleaved loop, and how to reach the key it runs under.
 pub(crate) struct Engine<C> {
@@ -82,29 +94,63 @@ impl<C: BlockCipher> Engine<C> {
         Some(Engine { keys: keys::<C>()? })
     }
 
+    /// Starts a message. `a0` is counter zero and `b0` the MAC's
+    /// first block, as little-endian numbers. Into `blocks`, in
+    /// order: counter zero encrypted; the MAC's first block
+    /// encrypted; counter one; and counter one encrypted, the first
+    /// block of keystream.
+    ///
+    /// Returns whether it ran, which it does wherever the engine was
+    /// built for this cipher.
+    pub(crate) fn start(
+        &self,
+        cipher: &C,
+        a0: u128,
+        b0: u128,
+        blocks: &mut [[u8; BLOCK]; 4],
+    ) -> bool {
+        let Some(schedule) = (self.keys)(cipher) else {
+            return false;
+        };
+        // SAFETY: the instructions were confirmed when the engine was
+        // built, the schedule holds `rounds + 1` round keys, and
+        // there is room for the four blocks written.
+        unsafe {
+            first(
+                schedule.keys(),
+                schedule.rounds(),
+                [a0 as u64, (a0 >> 64) as u64],
+                [b0 as u64, (b0 >> 64) as u64],
+                blocks.as_mut_ptr().cast(),
+            );
+        }
+        true
+    }
+
     /// Runs CCM over `data`, a whole number of blocks: the keystream
     /// from `counter`, and the MAC from `chain` over the plaintext.
-    /// Leaves `counter` at the block after the last and `chain` at
-    /// the MAC so far.
+    /// `encrypt` says which side of the keystream the plaintext is on.
+    /// `ahead` is the keystream block at `counter`. Leaves `counter`
+    /// at the block after the last and `chain` at the MAC so far.
     ///
-    /// Returns whether it ran, which it does when sealing, wherever
-    /// the engine was built for this cipher and the counter's low 32
-    /// bits do not wrap inside the run, which would take 64
-    /// gigabytes. Opening keeps the two passes, for the reason this
-    /// module gives.
+    /// Returns `None` where it did not run, and otherwise whether
+    /// `ahead` was left at the keystream of the block after the last,
+    /// which it is unless the groups ran. It runs wherever the engine
+    /// was built for this cipher and the counter's low 32 bits do not
+    /// wrap inside the run or just after it, which would take 64
+    /// gigabytes.
     pub(crate) fn run(
         &self,
         cipher: &C,
         chain: &mut [u8; BLOCK],
         counter: &mut [u8; BLOCK],
+        ahead: &mut [u8; BLOCK],
         data: &mut [u8],
         encrypt: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         debug_assert_eq!(data.len() % BLOCK, 0);
         let blocks = data.len() / BLOCK;
-        let Some(schedule) = (self.keys)(cipher) else {
-            return false;
-        };
+        let schedule = (self.keys)(cipher)?;
         let low = u32::from_be_bytes([
             counter[12],
             counter[13],
@@ -116,198 +162,241 @@ impl<C: BlockCipher> Engine<C> {
         // and 2^32 does not fit a 32-bit `usize`. These files are
         // built only for 64-bit architectures, so the cast was safe
         // where it stood, but the shape is the one that bites.
+        //
+        // The loop makes the keystream of the block after the last
+        // as well, so that one must not wrap either.
         let room = u64::from(u32::MAX - low) + 1;
-        if !encrypt || blocks == 0 || room < blocks as u64 {
-            return false;
+        if blocks == 0 || room <= blocks as u64 {
+            return None;
         }
-        // The counter block the two loops share and move along; the
-        // caller's own is advanced once at the end.
-        let mut block = *counter;
-        let groups = blocks / GROUP;
-        if groups > 0 {
+        let groups = if encrypt { blocks / GROUP } else { 0 };
+        let single = blocks - groups * GROUP;
+        let (singles, grouped) = data.split_at_mut(single * BLOCK);
+        if single > 0 {
+            let run = if encrypt { seal } else { open };
             // SAFETY: the instructions were confirmed when the engine
             // was built, the schedule holds `rounds + 1` round keys,
-            // and `data` holds at least `groups` whole groups.
+            // `singles` is `single` whole blocks with at least one,
+            // and the counter's low word does not wrap within them
+            // or the one after.
+            unsafe {
+                run(
+                    schedule.keys(),
+                    schedule.rounds(),
+                    chain.as_mut_ptr(),
+                    counter.as_ptr(),
+                    ahead.as_mut_ptr(),
+                    singles.as_mut_ptr(),
+                    single,
+                    low,
+                );
+            }
+        }
+        if groups > 0 {
+            // The counter the groups start from and move along; the
+            // caller's own is advanced once at the end.
+            let mut block = u128::from_be_bytes(*counter)
+                .wrapping_add(single as u128)
+                .to_be_bytes();
+            // SAFETY: as above, and `grouped` holds `groups` whole
+            // groups.
             unsafe {
                 seal_groups(
                     schedule.keys(),
                     schedule.rounds(),
                     chain.as_mut_ptr(),
                     block.as_mut_ptr(),
-                    data.as_mut_ptr(),
+                    grouped.as_mut_ptr(),
                     groups,
-                );
-            }
-        }
-        let rest = blocks - groups * GROUP;
-        if rest > 0 {
-            let low = u32::from_be_bytes([
-                block[12], block[13], block[14], block[15],
-            ]);
-            // SAFETY: as above, with `rest` whole blocks left after
-            // the groups and the counter standing at the first.
-            unsafe {
-                seal_blocks(
-                    schedule.keys(),
-                    schedule.rounds(),
-                    chain.as_mut_ptr(),
-                    block.as_ptr(),
-                    data[groups * SPAN..].as_mut_ptr(),
-                    rest,
-                    low,
                 );
             }
         }
         *counter = u128::from_be_bytes(*counter)
             .wrapping_add(blocks as u128)
             .to_be_bytes();
-        true
+        Some(groups == 0)
     }
 }
 
-/// The counter block for this iteration, in `v1`: the caller's block
-/// with its last four bytes replaced by the counter, big-endian.
-#[rustfmt::skip]
-macro_rules! counter_block {
-    () => {
-        concat!(
-            "mov v1.16b, v17.16b\n",
-            "rev {t:w}, {low:w}\n",
-            "mov v1.s[3], {t:w}\n",
-            "add {low:w}, {low:w}, #1\n",
-        )
-    };
-}
-
-/// One block through the cipher, its first round key `$key` rather
-/// than `k0`, which is what the fold uses.
-#[rustfmt::skip]
-macro_rules! rounds {
-    ($v:literal, $key:literal, $label:literal) => {
-        concat!(
-            "aese ", $v, ".16b, ", $key, ".16b\n",
-            "aesmc ", $v, ".16b, ", $v, ".16b\n",
-            "add {k}, {rk}, #16\n",
-            "mov {n}, {nr}\n",
-            $label, ":\n",
-            "ld1 {{v2.16b}}, [{k}], #16\n",
-            "aese ", $v, ".16b, v2.16b\n",
-            "aesmc ", $v, ".16b, ", $v, ".16b\n",
-            "subs {n}, {n}, #1\n",
-            "b.ne ", $label, "b\n",
-            "ld1 {{v2.16b, v3.16b}}, [{k}]\n",
-            "aese ", $v, ".16b, v2.16b\n",
-            "eor ", $v, ".16b, ", $v, ".16b, v3.16b\n",
-        )
-    };
-}
-
-/// Two blocks through the cipher at once, the keystream in `v1` from
-/// `k0` and the MAC chain in `v0` from the folded key. They share
-/// every round key after the first, so one load serves both.
-#[rustfmt::skip]
-macro_rules! rounds_both {
-    ($label:literal) => {
-        concat!(
-            "aese v0.16b, v7.16b\n",
-            "aesmc v0.16b, v0.16b\n",
-            "aese v1.16b, v6.16b\n",
-            "aesmc v1.16b, v1.16b\n",
-            "add {k}, {rk}, #16\n",
-            "mov {n}, {nr}\n",
-            $label, ":\n",
-            "ld1 {{v2.16b}}, [{k}], #16\n",
-            "aese v0.16b, v2.16b\n",
-            "aesmc v0.16b, v0.16b\n",
-            "aese v1.16b, v2.16b\n",
-            "aesmc v1.16b, v1.16b\n",
-            "subs {n}, {n}, #1\n",
-            "b.ne ", $label, "b\n",
-            "ld1 {{v2.16b, v3.16b}}, [{k}]\n",
-            "aese v1.16b, v2.16b\n",
-            "aese v0.16b, v2.16b\n",
-            "eor v1.16b, v1.16b, v3.16b\n",
-            "eor v0.16b, v0.16b, v3.16b\n",
-        )
-    };
-}
-
-/// The keystream applied to one block, and the plaintext folded into
-/// a round key for the MAC to take on the next pass.
-#[rustfmt::skip]
-macro_rules! apply {
-    () => {
-        concat!(
-            "ld1 {{v4.16b}}, [{data}]\n",
-            "eor v5.16b, v4.16b, v1.16b\n",
-            "st1 {{v5.16b}}, [{data}], #16\n",
-            "eor v7.16b, v6.16b, v4.16b\n",
-        )
-    };
-}
-
-/// The blocks left over after the whole groups, one at a time: the
-/// keystream of this block beside the MAC of the one before it, since
-/// a tail is too short to fill a group and too short for the lag to
-/// cost anything.
+/// A message's three first blocks through the cipher side by side;
+/// see [`Engine::start`] for what they are and the order they are
+/// written in.
+///
+/// The blocks arrive as words in registers and each result leaves in
+/// one store, so that the loop reading a block next finds it whole.
 ///
 /// # Safety
 /// Requires the AES instructions; `rk` must point at `rounds + 1`
-/// round keys, `chain` and `counter` at a block each, and `data` at
-/// `blocks` blocks, with `blocks >= 1` and `low`, the counter's last
-/// four bytes read big-endian, not wrapping within them.
+/// round keys, and `out` at room for four blocks.
 #[target_feature(enable = "aes")]
 #[rustfmt::skip]
-unsafe fn seal_blocks(
+unsafe fn first(
     rk: *const u32,
     rounds: usize,
-    chain: *mut u8,
-    counter: *const u8,
-    data: *mut u8,
-    blocks: usize,
-    low: u32,
+    a0: [u64; 2],
+    b0: [u64; 2],
+    out: *mut u8,
 ) {
     unsafe {
         core::arch::asm!(
-            "ld1 {{v0.16b}}, [{chain}]",
-            "ld1 {{v6.16b}}, [{rk}]",
-            "ld1 {{v17.16b}}, [{counter}]",
-            // The first block's keystream has no MAC to run beside
-            // it: the chain is still the caller's.
-            counter_block!(),
-            rounds!("v1", "v6", "4"),
-            apply!(),
-            "subs {blocks}, {blocks}, #1",
-            "b.eq 5f",
-            // Each pass: this block's keystream beside the MAC of the
-            // block before it.
-            "3:",
-            counter_block!(),
-            rounds_both!("2"),
-            apply!(),
-            "subs {blocks}, {blocks}, #1",
-            "b.ne 3b",
-            // The last block's MAC, with no keystream left.
-            "5:",
-            rounds!("v0", "v7", "6"),
-            "st1 {{v0.16b}}, [{chain}]",
-            rk = in(reg) rk,
-            nr = in(reg) rounds - 2,
-            chain = in(reg) chain,
-            counter = in(reg) counter,
-            data = inout(reg) data => _,
-            blocks = inout(reg) blocks => _,
-            low = inout(reg) low => _,
-            t = out(reg) _,
-            k = out(reg) _,
-            n = out(reg) _,
+            "fmov d0, {al}",
+            "mov v0.d[1], {ah}",
+            "fmov d1, {bl}",
+            "mov v1.d[1], {bh}",
+            // Counter one: the counter field is big-endian, so its
+            // low byte is the block's last, the top of the high word.
+            "orr {ah}, {ah}, #0x0100000000000000",
+            "fmov d2, {al}",
+            "mov v2.d[1], {ah}",
+            "str q2, [{out}, #32]",
+            "ld1 {{v3.16b}}, [{rk}], #16",
+            "2:",
+            "aese v0.16b, v3.16b",
+            "aesmc v0.16b, v0.16b",
+            "aese v1.16b, v3.16b",
+            "aesmc v1.16b, v1.16b",
+            "aese v2.16b, v3.16b",
+            "aesmc v2.16b, v2.16b",
+            "ld1 {{v3.16b}}, [{rk}], #16",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            "ld1 {{v4.16b}}, [{rk}]",
+            "aese v0.16b, v3.16b",
+            "aese v1.16b, v3.16b",
+            "aese v2.16b, v3.16b",
+            "eor v0.16b, v0.16b, v4.16b",
+            "eor v1.16b, v1.16b, v4.16b",
+            "eor v2.16b, v2.16b, v4.16b",
+            "str q0, [{out}]",
+            "str q1, [{out}, #16]",
+            "str q2, [{out}, #48]",
+            rk = inout(reg) rk => _,
+            n = inout(reg) rounds - 1 => _,
+            al = in(reg) a0[0],
+            ah = inout(reg) a0[1] => _,
+            bl = in(reg) b0[0],
+            bh = in(reg) b0[1],
+            out = in(reg) out,
             out("v0") _, out("v1") _, out("v2") _, out("v3") _,
-            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-            out("v17") _,
+            out("v4") _,
             options(nostack),
         );
     }
 }
+
+/// The loop a block ahead, written once for both directions. `$key`
+/// makes the MAC block's first key in `v7`: `v4` is the block as it
+/// was read, `v5` that block with the keystream's state on it, `v16`
+/// the first round key and `v19` the first and last together.
+macro_rules! ahead_loop {
+    ($name:ident, $key:literal, $doc:literal) => {
+#[doc = $doc]
+        ///
+        /// # Safety
+        /// Requires the AES instructions; `rk` must point at
+        /// `rounds + 1` round keys, `chain`, `counter` and `ahead`
+        /// at a block each, and `data` at `blocks` blocks, with
+        /// `blocks >= 1`. `low` is the counter's last four bytes
+        /// read big-endian, which must not wrap within the blocks
+        /// or the one after them, and `ahead` holds that counter's
+        /// keystream block, and is left holding the one for the
+        /// block after the last.
+        #[target_feature(enable = "aes")]
+        #[allow(clippy::too_many_arguments)]
+        #[rustfmt::skip]
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            chain: *mut u8,
+            counter: *const u8,
+            ahead: *mut u8,
+            data: *mut u8,
+            blocks: usize,
+            low: u32,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    "ld1 {{v16.16b}}, [{rk}]",
+                    "ld1 {{v18.16b}}, [{last}]",
+                    "eor v19.16b, v16.16b, v18.16b",
+                    "ld1 {{v17.16b}}, [{counter}]",
+                    "ld1 {{v0.16b}}, [{chain}]",
+                    "ld1 {{v1.16b}}, [{ahead}]",
+                    // Both as they stood before the last round key.
+                    "eor v0.16b, v0.16b, v18.16b",
+                    "eor v1.16b, v1.16b, v18.16b",
+                    "3:",
+                    // This block, under the keystream in hand.
+                    "ld1 {{v4.16b}}, [{data}]",
+                    "eor v5.16b, v4.16b, v1.16b",
+                    $key,
+                    "eor v5.16b, v5.16b, v18.16b",
+                    "st1 {{v5.16b}}, [{data}], #16",
+                    // The next keystream block, and this MAC block's
+                    // rounds beside its own.
+                    "add {low:w}, {low:w}, #1",
+                    "rev {t:w}, {low:w}",
+                    "mov v1.16b, v17.16b",
+                    "mov v1.s[3], {t:w}",
+                    "aese v0.16b, v7.16b",
+                    "aesmc v0.16b, v0.16b",
+                    "aese v1.16b, v16.16b",
+                    "aesmc v1.16b, v1.16b",
+                    "add {k}, {rk}, #16",
+                    "mov {n}, {nr}",
+                    "2:",
+                    "ld1 {{v2.16b}}, [{k}], #16",
+                    "aese v0.16b, v2.16b",
+                    "aesmc v0.16b, v0.16b",
+                    "aese v1.16b, v2.16b",
+                    "aesmc v1.16b, v1.16b",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    "ld1 {{v2.16b}}, [{k}]",
+                    "aese v0.16b, v2.16b",
+                    "aese v1.16b, v2.16b",
+                    "subs {blocks}, {blocks}, #1",
+                    "b.ne 3b",
+                    "eor v0.16b, v0.16b, v18.16b",
+                    "eor v1.16b, v1.16b, v18.16b",
+                    "st1 {{v0.16b}}, [{chain}]",
+                    "st1 {{v1.16b}}, [{ahead}]",
+                    rk = in(reg) rk,
+                    last = in(reg) rk.add(4 * rounds),
+                    nr = in(reg) rounds - 2,
+                    chain = in(reg) chain,
+                    counter = in(reg) counter,
+                    ahead = in(reg) ahead,
+                    data = inout(reg) data => _,
+                    blocks = inout(reg) blocks => _,
+                    low = inout(reg) low => _,
+                    t = out(reg) _,
+                    k = out(reg) _,
+                    n = out(reg) _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v4") _,
+                    out("v5") _, out("v7") _, out("v16") _,
+                    out("v17") _, out("v18") _, out("v19") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+// The plaintext is what was read: the two round keys and it.
+ahead_loop!(
+    seal,
+    "eor v7.16b, v4.16b, v19.16b",
+    "Encrypts a run of blocks and takes the MAC over what they were."
+);
+// The plaintext is what is written, whose last round key cancels the
+// chain's: the first round key and the keystream's state on the
+// ciphertext.
+ahead_loop!(
+    open,
+    "eor v7.16b, v5.16b, v16.16b",
+    "Decrypts a run of blocks and takes the MAC over what they are."
+);
 
 /// One block of a group: the MAC block it belongs to, with the
 /// plaintext already in `$pt`, and the keystream block `$ks` beside

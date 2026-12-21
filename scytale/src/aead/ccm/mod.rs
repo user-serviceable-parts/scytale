@@ -291,10 +291,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         if !whole.is_empty() {
             let kept = ahead.then_some(&mut *keystream);
             let chain = &mut mac.chain;
-            if !self.interleaved(chain, counter, kept, whole, encrypt) {
-                // The block in hand is the keystream of a counter
-                // this is about to pass.
-                ahead = false;
+            // Without the loop the block in hand is the keystream
+            // of a counter this is about to pass.
+            let left = self.interleaved(chain, counter, kept, whole, encrypt);
+            ahead = left.unwrap_or(false);
+            if left.is_none() {
                 if encrypt {
                     mac.update(whole);
                     self.ctr.apply_blocks(counter, whole);
@@ -328,9 +329,10 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         }
     }
 
-    /// Both halves over whole blocks in one loop, where there is one;
-    /// returns whether it ran. `ahead` is the keystream block at
-    /// `counter` where the start left one, and is kept so.
+    /// Both halves over whole blocks in one loop, where there is one.
+    /// `ahead` is the keystream block at `counter` where the start
+    /// left one. Returns `None` where no loop ran, and otherwise
+    /// whether `ahead` was left at the new counter's keystream.
     fn interleaved(
         &self,
         chain: &mut [u8; BLOCK],
@@ -338,28 +340,22 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         ahead: Option<&mut [u8; BLOCK]>,
         whole: &mut [u8],
         encrypt: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let cipher = self.ctr.cipher();
-        // The loop here starts from a keystream block already made,
-        // which only its own start leaves.
+        // The loops start from a keystream block already made, which
+        // only their own start leaves.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let (native, ahead) = (self.native.as_ref()?, ahead?);
         #[cfg(target_arch = "x86_64")]
-        return match (&self.native, ahead) {
-            (Some(native), Some(ahead)) => {
-                native.run(cipher, chain, counter, ahead, whole, encrypt)
-            }
-            _ => false,
-        };
+        return native
+            .run(cipher, chain, counter, ahead, whole, encrypt)
+            .then_some(true);
         #[cfg(target_arch = "aarch64")]
-        return match (&self.native, ahead) {
-            (Some(native), _) => {
-                native.run(cipher, chain, counter, whole, encrypt)
-            }
-            _ => false,
-        };
+        return native.run(cipher, chain, counter, ahead, whole, encrypt);
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let _ = (cipher, chain, counter, ahead, whole, encrypt);
-            false
+            None
         }
     }
 
@@ -380,7 +376,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
     /// block back whole before its bytes had landed, and waited for
     /// them.
     fn start(&self, a0: u128, b0: u128, first: &mut [[u8; BLOCK]; 4]) -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some(native) = &self.native
             && native.start(self.ctr.cipher(), a0, b0, first)
         {
@@ -629,7 +625,7 @@ pub(crate) mod tests {
         sp800_38c_example_4(under);
         rfc3610_packets_1_to_3(under);
         kernels_agree(under);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         the_loop_stops_short_of_the_carry(under);
     }
 
@@ -873,8 +869,14 @@ pub(crate) mod tests {
     /// the end of those four bytes, touching nothing, and leave it
     /// to the code that carries; and one that stops just short must
     /// run, and leave the keystream of the last counter there is.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn the_loop_stops_short_of_the_carry(under: &crate::features::Under) {
+        // Whether the loop ran and left its block in hand, which is
+        // said differently by each.
+        #[cfg(target_arch = "x86_64")]
+        let ran = |answer: bool| answer;
+        #[cfg(target_arch = "aarch64")]
+        let ran = |answer: Option<bool>| answer == Some(true);
         let ccm = Ccm::<Aes128>::new(under.ctx(), &Key::from([0x52u8; 16]));
         let Some(native) = &ccm.native else {
             return;
@@ -895,28 +897,28 @@ pub(crate) mod tests {
         // Two blocks: the second is the last counter there is, and
         // the one after it would wrap.
         let mut data = plain;
-        assert!(!native.run(
+        assert!(!ran(native.run(
             cipher,
             &mut chain,
             &mut counter,
             &mut ahead,
             &mut data,
             true
-        ));
+        )));
         assert_eq!((chain, counter, ahead), before);
         assert_eq!(data, plain);
 
         // One block: it runs, and what it leaves in hand is the
         // keystream of that last counter.
         let (first, rest) = data.split_at_mut(BLOCK);
-        assert!(native.run(
+        assert!(ran(native.run(
             cipher,
             &mut chain,
             &mut counter,
             &mut ahead,
             first,
             true
-        ));
+        )));
         let mut want = before.2;
         xor(&mut want, &plain[..BLOCK]);
         assert_eq!(first, want);

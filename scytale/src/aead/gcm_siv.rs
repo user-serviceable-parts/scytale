@@ -666,13 +666,13 @@ impl Native<'_> {
 
     /// One block through the cipher.
     fn encrypt_one(self, block: [u8; BLOCK]) -> [u8; BLOCK] {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             gcm::native::encrypt_one(self.kernel, self.schedule, block)
         }
         // The counter loop: a block of zeros under a counter is that
         // counter encrypted, which is all that is asked for here.
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let mut counter = block;
             let mut out = [0u8; BLOCK];
