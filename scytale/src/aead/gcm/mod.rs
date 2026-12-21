@@ -96,11 +96,11 @@ pub(crate) use self::riscv64 as native;
 pub(crate) use self::x86_64 as native;
 
 use core::fmt;
-use core::marker::PhantomData;
 
 use super::ghash::{self, BLOCK, Ghash};
 use crate::aead::Aead;
-use crate::cipher::mode::{ByteOrder, counter_blocks, xor};
+use crate::cipher::mode::ctr::Counters;
+use crate::cipher::mode::xor;
 use crate::cipher::{BlockCipher, OneBlock};
 use crate::constant_time;
 use crate::features::{self, Chosen, Dispatcher, Features};
@@ -156,14 +156,46 @@ enum Engine<C: BlockCipher<Block = [u8; BLOCK]>> {
         target_arch = "x86_64"
     ))]
     Native(native::Engine<C>),
-    /// The counter loop over the cipher's own bulk encrypt, with the
-    /// hash run separately.
-    /// `PhantomData` because on an architecture with no loop
-    /// written out for it this is the only variant, and `C` would
-    /// then be a parameter the type never mentions, which does not
-    /// compile. It costs nothing at run time.
-    Generic(PhantomData<C>),
+    /// Counter mode's own loop and the hash, each as its module has
+    /// it, taken a little of the message at a time in turn.
+    Generic(Plain<C>),
 }
+
+/// What the generic engine works out once for a key: which of
+/// counter mode's loops runs, and the hash subkey prepared.
+struct Plain<C: BlockCipher<Block = [u8; BLOCK]>> {
+    counters: Counters<C>,
+    subkey: ghash::Subkey,
+}
+
+impl<C: BlockCipher<Block = [u8; BLOCK]>> Clone for Plain<C> {
+    fn clone(&self) -> Self {
+        Plain {
+            counters: self.counters.clone(),
+            subkey: self.subkey.clone(),
+        }
+    }
+}
+
+impl<C: BlockCipher<Block = [u8; BLOCK]>> Plain<C> {
+    fn new(ctx: Context, h: &[u8; BLOCK], cipher: &C) -> Self {
+        Plain {
+            counters: Counters::new(ctx, cipher),
+            subkey: ghash::Subkey::new(ctx, h),
+        }
+    }
+}
+
+/// How much of a message the generic engine gives the counter and
+/// the hash in turn.
+///
+/// Short enough that what one has just written is still close by
+/// for the other, and long enough that the cost of going from one
+/// to the other is spread thin. Measured for AES-128-GCM on x86-64
+/// without AVX, sixteen kilobytes at a time: turns of eight blocks
+/// cost a quarter more than turns of thirty-two, and the whole
+/// message to one and then the other a tenth more.
+const TURN: usize = 32 * BLOCK;
 
 /// By hand rather than derived: an engine holds no cipher, only a
 /// pointer to the loop written for one, so it clones whatever `C` is.
@@ -176,7 +208,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Clone for Engine<C> {
                 target_arch = "x86_64"
             ))]
             Engine::Native(engine) => Engine::Native(engine.clone()),
-            Engine::Generic(_) => Engine::Generic(PhantomData),
+            Engine::Generic(plain) => Engine::Generic(plain.clone()),
         }
     }
 }
@@ -249,36 +281,41 @@ pub(crate) fn profiles<C: BlockCipher<Block = [u8; BLOCK]>>()
 }
 
 impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
-    /// The engine of the first kernel `ctx` allows for this cipher,
-    /// under hash subkey `h`.
-    fn new(ctx: Context, h: &[u8; BLOCK]) -> Self {
+    /// The engine of the first kernel `ctx` allows that can read
+    /// `cipher`'s schedule, under hash subkey `h`. The cipher chose
+    /// its own kernel, which may be one the loops written out cannot
+    /// read, and the generic engine is then the one.
+    fn new(ctx: Context, h: &[u8; BLOCK], cipher: &C) -> Self {
         // The list ends in the portable row, which needs nothing, so
         // there is always one; the fallback is for the type checker.
         features::choose(ctx, kernels::<C>())
             .and_then(|chosen| Self::with(h, chosen))
-            .unwrap_or(Engine::Generic(PhantomData))
+            .flatten()
+            .filter(|engine| engine.reads(cipher))
+            .unwrap_or_else(|| Engine::Generic(Plain::new(ctx, h, cipher)))
     }
 
-    /// The engine `kernel` names, or `None` where it is not written
-    /// for this cipher. That the processor has its instructions is
-    /// the caller's to have settled from the kernel's row, by the set
-    /// in force or by what was detected.
-    fn with(h: &[u8; BLOCK], chosen: Chosen<Kernel>) -> Option<Self> {
+    /// The engine written out for the kernel `chosen` names: `None`
+    /// where it is not written for this cipher, and `Some(None)` for
+    /// the portable row, which has none and takes the generic one.
+    /// That the processor has its instructions is the caller's to
+    /// have settled from the kernel's row, by the set in force or by
+    /// what was detected.
+    fn with(h: &[u8; BLOCK], chosen: Chosen<Kernel>) -> Option<Option<Self>> {
         let _ = h;
         match chosen.kernel() {
-            Kernel::Portable => Some(Engine::Generic(PhantomData)),
+            Kernel::Portable => Some(None),
             #[cfg(any(
                 target_arch = "aarch64",
                 target_arch = "riscv64",
                 target_arch = "x86_64"
             ))]
-            _ => native::Engine::of(h, chosen).map(Engine::Native),
+            _ => native::Engine::of(h, chosen).map(Engine::Native).map(Some),
         }
     }
 
-    /// This engine where it can read `cipher`'s schedule, and the
-    /// generic one where it cannot: the cipher chose its own kernel,
-    /// which may be one these loops cannot read.
+    /// Whether this engine can read `cipher`'s schedule, which the
+    /// generic one always can.
     #[cfg_attr(
         not(any(
             target_arch = "aarch64",
@@ -287,20 +324,17 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
         )),
         allow(unused_variables)
     )]
-    fn over(self, cipher: &C) -> Self {
+    fn reads(&self, cipher: &C) -> bool {
         match self {
             #[cfg(any(
                 target_arch = "aarch64",
                 target_arch = "riscv64",
                 target_arch = "x86_64"
             ))]
-            Engine::Native(_)
-                if !native::keys::<C>()
-                    .is_some_and(|keys| keys(cipher).is_some()) =>
-            {
-                Engine::Generic(PhantomData)
+            Engine::Native(_) => {
+                native::keys::<C>().is_some_and(|keys| keys(cipher).is_some())
             }
-            engine => engine,
+            Engine::Generic(_) => true,
         }
     }
 
@@ -324,6 +358,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
 ///
 /// Everything settled by the key it borrows from the engine, so
 /// starting a message copies nothing that the key already worked out.
+// The generic arm is the larger by the hash's own state, which a
+// message has to have somewhere; boxed, every message on that arm
+// would pay for an allocation, and there is no allocator to ask
+// where this is built without one.
+#[allow(clippy::large_enum_variant)]
 enum Hash<'a, C: BlockCipher<Block = [u8; BLOCK]>> {
     #[cfg(any(
         target_arch = "aarch64",
@@ -333,10 +372,8 @@ enum Hash<'a, C: BlockCipher<Block = [u8; BLOCK]>> {
     Native(native::Hasher<'a, C>),
     Generic {
         hash: Ghash,
-        /// What the other arm borrows from the engine. On an
-        /// architecture with no such arm nothing is borrowed, and the
-        /// lifetime would otherwise go unused.
-        engine: core::marker::PhantomData<&'a C>,
+        /// Counter mode's loop, as the key settled it.
+        counters: &'a Counters<C>,
     },
 }
 
@@ -350,9 +387,9 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hash<'a, C> {
                 target_arch = "x86_64"
             ))]
             Engine::Native(engine) => Hash::Native(native::Hasher::new(engine)),
-            Engine::Generic(_) => Hash::Generic {
-                hash: Ghash::new(gcm.ctx, &gcm.h),
-                engine: core::marker::PhantomData,
+            Engine::Generic(plain) => Hash::Generic {
+                hash: Ghash::under(&plain.subkey),
+                counters: &plain.counters,
             },
         }
     }
@@ -414,16 +451,15 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hash<'a, C> {
             Hash::Native(hasher) => {
                 hasher.bulk(cipher, counter, direction, data)
             }
-            Hash::Generic { hash, .. } => {
-                if direction == Direction::Decrypt {
-                    hash.update(data);
-                }
-                // GCM counts in the last four bytes of the block and
-                // wraps inside them, which is what the counter loop
-                // does, so there is no boundary to split the run at.
-                counter_blocks(cipher, counter, ByteOrder::Big, data);
-                if direction == Direction::Encrypt {
-                    hash.update(data);
+            Hash::Generic { hash, counters } => {
+                for turn in data.chunks_mut(TURN) {
+                    if direction == Direction::Decrypt {
+                        hash.update(turn);
+                    }
+                    counters.wrapping(cipher, counter, turn);
+                    if direction == Direction::Encrypt {
+                        hash.update(turn);
+                    }
                 }
             }
         }
@@ -433,9 +469,6 @@ impl<'a, C: BlockCipher<Block = [u8; BLOCK]>> Hash<'a, C> {
 /// GCM over a block cipher.
 #[derive(Clone)]
 pub struct Gcm<C: BlockCipher<Block = [u8; BLOCK]>> {
-    /// What the mode was built under, for the hash each message
-    /// starts where no loop is written for the cipher.
-    ctx: Context,
     cipher: C,
     /// The hash subkey, the cipher applied to a block of zeros.
     h: [u8; BLOCK],
@@ -472,13 +505,8 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Gcm<C> {
         let cipher = C::new(ctx, key);
         let mut h = [0u8; BLOCK];
         cipher.encrypt_one(&mut h);
-        let engine = Engine::<C>::new(ctx, &h).over(&cipher);
-        Gcm {
-            ctx,
-            engine,
-            cipher,
-            h,
-        }
+        let engine = Engine::<C>::new(ctx, &h, &cipher);
+        Gcm { engine, cipher, h }
     }
 
     /// The feature profiles this mode tells apart, best first; see
@@ -1650,6 +1678,65 @@ pub(crate) mod tests {
             );
             assert!(matches!(other.engine, Engine::Generic(_)));
         };
+    }
+
+    /// The engine with no loop of its own, under every pairing of
+    /// the hash's kernels and counter mode's that the processor has
+    /// and that leaves GCM without one: against the portable code,
+    /// both ways, at every length through a few turns and at some
+    /// further on, with additional data and without.
+    ///
+    /// The kernel lists do not reach these: a row of GCM's own is a
+    /// loop written out, and the row without one has nothing for the
+    /// hash or the counter to be fast with.
+    #[test]
+    fn the_generic_engine_agrees_under_every_pairing() {
+        use crate::cipher::mode::ctr;
+        const LONG: usize = 1000;
+        let key = Key::from([0x4bu8; 16]);
+        let reference = Gcm::<Aes128>::new(Context::portable(), &key);
+        let nonce = [0x5cu8; 12];
+        let message: [u8; LONG] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let mut ran = 0;
+        for hash in ghash::PROFILES {
+            for (_, counter) in ctr::KERNELS {
+                let needs = hash.union(*counter);
+                let Ok(ctx) = Context::try_new(needs) else {
+                    continue;
+                };
+                let gcm = Gcm::<Aes128>::new(ctx, &key);
+                if gcm.kernel() != Kernel::Portable {
+                    continue;
+                }
+                ran += 1;
+                for len in (0..=300).chain([511, 512, 513, LONG]) {
+                    for aad in [&[][..], &[0x6du8; 21][..], &[0x7e; 40][..]] {
+                        let at = (needs, len, aad.len());
+                        let mut want = message;
+                        let mut want_tag = [0u8; 16];
+                        reference
+                            .encrypt(
+                                &nonce,
+                                aad,
+                                &mut want[..len],
+                                &mut want_tag,
+                            )
+                            .unwrap();
+                        let mut got = message;
+                        let mut tag = [0u8; 16];
+                        gcm.encrypt(&nonce, aad, &mut got[..len], &mut tag)
+                            .unwrap();
+                        assert_eq!(got[..len], want[..len], "{at:?}");
+                        assert_eq!(tag, want_tag, "tag, {at:?}");
+                        gcm.decrypt(&nonce, aad, &mut got[..len], &tag)
+                            .unwrap_or_else(|e| panic!("{at:?}: {e:?}"));
+                        assert_eq!(got[..len], message[..len], "{at:?}");
+                    }
+                }
+            }
+        }
+        // The pairing that needs nothing is always there.
+        assert!(ran >= 1);
     }
 
     #[test]

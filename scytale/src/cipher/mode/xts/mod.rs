@@ -405,17 +405,21 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
         bits: usize,
         encrypt: bool,
     ) -> Result<(), Error> {
-        let mut t = self.start(tweak, data.len())?;
+        // The tweak is a number from here on, handed on by value. As
+        // a block passed by reference it was taken apart into bytes
+        // and put together again around every call, thirty
+        // instructions of a one-block call's three hundred and fifty.
+        let t = self.start(tweak, data.len())?;
         // Bytes of the partial block, if there is one.
         let short = (bits % (BLOCK * 8)).div_ceil(8);
         let (whole, stolen) = Self::split(data, short);
-        self.bulk(whole, &mut t, encrypt);
+        let t = self.bulk(whole, t, encrypt);
         if let Some((last, short)) = stolen {
             let mask = match bits % 8 {
                 0 => 0xff,
                 b => 0xffu8 << (8 - b),
             };
-            self.steal(last, short, mask, &mut t, encrypt);
+            self.steal(last, short, mask, t, encrypt);
         }
         Ok(())
     }
@@ -435,16 +439,15 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
         last: &mut [u8; BLOCK],
         short: &mut [u8],
         mask: u8,
-        t: &mut [u8; BLOCK],
+        t: u128,
         encrypt: bool,
     ) {
-        let mut first = *t;
-        let mut second = *t;
-        if encrypt {
-            multiply_by_alpha(&mut second);
+        let (first, second) = if encrypt {
+            (t, alpha(t))
         } else {
-            multiply_by_alpha(&mut first);
-        }
+            (alpha(t), t)
+        };
+        let (first, second) = (first.to_le_bytes(), second.to_le_bytes());
 
         xor(last, &first);
         if encrypt {
@@ -472,22 +475,17 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
         }
         xor(&mut carried, &second);
         last.copy_from_slice(&carried);
-        *t = second;
     }
 
     /// The first tweak: the tweak value encrypted under the second
     /// key. Also checks the length.
-    fn start(
-        &self,
-        tweak: &C::Block,
-        len: usize,
-    ) -> Result<[u8; BLOCK], Error> {
+    fn start(&self, tweak: &C::Block, len: usize) -> Result<u128, Error> {
         if len < BLOCK {
             return Err(Error::InvalidLength(len));
         }
         let mut start = *tweak;
         self.tweak.encrypt_one(&mut start);
-        Ok(start)
+        Ok(u128::from_le_bytes(start))
     }
 
     /// Splits a data unit into the blocks handled normally and, if
@@ -509,32 +507,28 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
         (whole, rest.split_first_chunk_mut::<BLOCK>())
     }
 
-    /// Runs the blocks that need no stealing, in groups, advancing
-    /// the tweak as it goes.
-    fn bulk(&self, data: &mut [u8], t: &mut [u8; BLOCK], encrypt: bool) {
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "x86_64"
-        ))]
+    /// Runs the blocks that need no stealing, in groups, from tweak
+    /// `t`, and hands back the tweak after the last.
+    fn bulk(&self, data: &mut [u8], t: u128, encrypt: bool) -> u128 {
+        #[cfg(target_arch = "x86_64")]
         if let Engine::Native(engine) = &self.engine {
-            engine.bulk(&self.data, t, data, encrypt);
-            return;
+            return engine.bulk(&self.data, t, data, encrypt);
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if let Engine::Native(engine) = &self.engine {
+            let mut block = t.to_le_bytes();
+            engine.bulk(&self.data, &mut block, data, encrypt);
+            return u128::from_le_bytes(block);
         }
         let (whole, _) = data.as_chunks_mut::<BLOCK>();
         let mut tweaks = [[0u8; BLOCK]; LANES];
+        let mut value = t;
         for group in whole.chunks_mut(LANES) {
             let tweaks = &mut tweaks[..group.len()];
-            // The tweak stays in registers across the group. Stored
-            // and read back for the next block, the sixteen-byte read
-            // would cross narrower stores still in the store buffer,
-            // which the processor cannot forward and must wait out.
-            let mut value = u128::from_le_bytes(*t);
             for tweak in tweaks.iter_mut() {
                 *tweak = value.to_le_bytes();
                 value = alpha(value);
             }
-            *t = value.to_le_bytes();
             for (block, tweak) in group.iter_mut().zip(&*tweaks) {
                 xor(block, tweak);
             }
@@ -547,12 +541,8 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
                 xor(block, tweak);
             }
         }
+        value
     }
-}
-
-/// Advances the tweak, for a caller holding it as a block.
-fn multiply_by_alpha(tweak: &mut [u8; BLOCK]) {
-    *tweak = alpha(u128::from_le_bytes(*tweak)).to_le_bytes();
 }
 
 /// Multiplication by the field element the standard calls alpha, on
@@ -691,21 +681,33 @@ pub(crate) mod tests {
         // its own tweaks goes wrong only for the ones whose top bits
         // come back through the polynomial in some way it mishandles,
         // which one sector's tweaks need not show.
+        //
+        // And at a length short of a group of the wider width, where
+        // the bodies make the tweaks themselves, eight to a call.
         const LEN: usize = 3 * 16 * BLOCK + 5 * BLOCK + 3;
+        const SHORT: usize = 9 * BLOCK + 3;
         for sector in 0..256u32 {
             let mut t = [0u8; BLOCK];
             t[..4].copy_from_slice(
                 &sector.wrapping_mul(0x9e37_79b9).to_le_bytes(),
             );
-            let mut want = [0u8; LEN];
-            want.copy_from_slice(&message[..LEN]);
-            all[all.len() - 1].encrypt(&t, &mut want).unwrap();
-            let mut got = [0u8; LEN];
-            got.copy_from_slice(&message[..LEN]);
-            all[0].encrypt(&t, &mut got).unwrap();
-            assert_eq!(got, want, "encrypt, sector {sector}");
-            all[0].decrypt(&t, &mut got).unwrap();
-            assert_eq!(got[..], message[..LEN], "decrypt, sector {sector}");
+            for len in [LEN, SHORT] {
+                let mut want = [0u8; LEN];
+                want.copy_from_slice(&message[..LEN]);
+                let want = &mut want[..len];
+                all[all.len() - 1].encrypt(&t, want).unwrap();
+                let mut got = [0u8; LEN];
+                got.copy_from_slice(&message[..LEN]);
+                let got = &mut got[..len];
+                all[0].encrypt(&t, got).unwrap();
+                assert_eq!(got, want, "encrypt {len}, sector {sector}");
+                all[0].decrypt(&t, got).unwrap();
+                assert_eq!(
+                    got[..],
+                    message[..len],
+                    "decrypt {len}, sector {sector}"
+                );
+            }
         }
     }
 

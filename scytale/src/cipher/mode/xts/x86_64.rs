@@ -1,8 +1,8 @@
 //! XTS written out for processors with the AES instructions.
 //!
 //! Everything the loops need they own: the round keys come in as a
-//! pointer and the tweaks in a buffer the caller filled, and nothing
-//! else is taken from elsewhere.
+//! pointer and the first tweak by value, and nothing else is taken
+//! from elsewhere.
 //!
 //! # What the one loop saves
 //!
@@ -19,13 +19,14 @@
 //! Each is the one before it multiplied by the field element the
 //! standard calls alpha, which is a shift and a conditional exclusive
 //! or: six instructions on the integer ports, which the cipher is not
-//! using. For the narrower bodies the caller works them out there and
-//! leaves them in a buffer, so those bodies read them and spend no
-//! vector work making them.
+//! using. The narrower bodies work them out there and copy each to a
+//! register of its own as it is made; see `body!`.
 //!
 //! The wider loop makes its own, in the registers, because sixteen
 //! made one from the last take longer than the cipher takes over the
-//! sixteen blocks they are for; see `wide!`.
+//! sixteen blocks they are for; see `wide!`. It leaves the next
+//! sixteen made, in a buffer, and the blocks of a call left after it
+//! take theirs from there: see `kept!`.
 //!
 //! # Availability
 //!
@@ -72,82 +73,8 @@ impl Tweaks {
         Tweaks(MaybeUninit::uninit())
     }
 
-    fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr().cast()
-    }
-
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.0.as_mut_ptr().cast()
-    }
-}
-
-/// The most tweaks a call starts with for which it is worth writing
-/// each as one store; see [`put`]. Making the register costs every
-/// tweak a little, and what it saves is one wait that all of them
-/// share: measured, a call of up to six blocks gains by it (twenty
-/// cycles of fifty-five for one block, four of sixty-three for six)
-/// and one of seven or eight loses a few.
-const AT_ONCE: usize = 6;
-
-/// Writes the next `take` tweaks, leaving `value` on the one after.
-///
-/// Each is the one before it multiplied by alpha, so this is a chain
-/// of dependent shifts. Four shorter chains run together were tried
-/// and came out slower: the bounds checks that picking among them
-/// needs cost more than the waiting they save.
-///
-/// The value goes in and comes out by value. Through a `&mut u128`,
-/// rustc 1.100 keeps it in a stack slot between groups and rebuilds it
-/// there a byte at a time after every fill, on the chain's critical
-/// path: some twenty cycles a group, a fifth of the wide loop's rate
-/// and a third of the narrow one's.
-fn fill<const NOW: bool>(
-    tweaks: &mut Tweaks,
-    take: usize,
-    mut value: u128,
-) -> u128 {
-    debug_assert!(take <= WIDE_GROUP);
-    let first = tweaks.0.as_mut_ptr().cast::<[u8; BLOCK]>();
-    for i in 0..take.min(WIDE_GROUP) {
-        // SAFETY: `i` is below `WIDE_GROUP`, the number of tweaks the
-        // buffer holds, and a byte array may be written anywhere.
-        unsafe { put::<NOW>(first.add(i), value) };
-        value = super::alpha(value);
-    }
-    value
-}
-
-/// Writes one tweak. `NOW` says the loops are about to read it.
-///
-/// A tweak is two words here and a block there. Written as two
-/// words and read back at once as a block, it cannot be forwarded,
-/// and the read waits a dozen cycles for both to reach the cache: so
-/// the tweaks a call starts with go out as one store, from a register
-/// built for it. The ones worked out a group ahead have long landed
-/// by the time they are read, and are written the cheaper way.
-///
-/// # Safety
-/// `slot` must be writable, and where `NOW` is set the processor must
-/// have AVX, which every body here needs anyway.
-#[inline(always)]
-unsafe fn put<const NOW: bool>(slot: *mut [u8; BLOCK], value: u128) {
-    unsafe {
-        if NOW {
-            core::arch::asm!(
-                // The register by name: a target without SSE in its
-                // baseline will not pick one of the class.
-                "vmovq xmm0, {low}",
-                "vpinsrq xmm0, xmm0, {high}, 1",
-                "vmovdqu [{slot}], xmm0",
-                low = in(reg) value as u64,
-                high = in(reg) (value >> 64) as u64,
-                slot = in(reg) slot,
-                out("xmm0") _,
-                options(nostack, preserves_flags),
-            );
-        } else {
-            slot.write(value.to_le_bytes());
-        }
     }
 }
 
@@ -156,6 +83,9 @@ pub(crate) struct Engine<C> {
     keys: Keys<C>,
     /// Whether the wider loop can run here as well.
     wide: bool,
+    /// Whether the processor has AVX, which every body here but the
+    /// ones in the older encoding is written in.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -166,6 +96,7 @@ impl<C> Clone for Engine<C> {
         Engine {
             keys: self.keys,
             wide: self.wide,
+            vex: self.vex,
         }
     }
 }
@@ -174,10 +105,10 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        if self.wide {
-            Kernel::Vaes
-        } else {
-            Kernel::Aesni
+        match (self.vex, self.wide) {
+            (false, _) => Kernel::Sse,
+            (true, true) => Kernel::Vaes,
+            (true, false) => Kernel::Aesni,
         }
     }
 
@@ -186,26 +117,28 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        let wide = match kernel {
-            Kernel::Vaes => true,
-            Kernel::Aesni => false,
+        let (vex, wide) = match kernel {
+            Kernel::Vaes => (true, true),
+            Kernel::Aesni => (true, false),
+            Kernel::Sse => (false, false),
             _ => return None,
         };
         Some(Engine {
             keys: keys_either_way::<C>()?,
             wide,
+            vex,
         })
     }
 
-    /// Runs `data`, a whole number of blocks, from tweak `t`, leaving
-    /// `t` on the tweak after the last block.
+    /// Runs `data`, a whole number of blocks, from tweak `t`, and
+    /// hands back the tweak after the last block.
     pub(crate) fn bulk(
         &self,
         cipher: &C,
-        t: &mut [u8; BLOCK],
+        t: u128,
         data: &mut [u8],
         encrypt: bool,
-    ) {
+    ) -> u128 {
         debug_assert_eq!(data.len() % BLOCK, 0);
         let Some(schedule) = (self.keys)(cipher, !encrypt) else {
             // The engine is built for one cipher type, and only
@@ -217,22 +150,19 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
         };
         let (rk, rounds) = (schedule.keys(), schedule.rounds());
         let bodies = if encrypt { &ENCRYPT } else { &DECRYPT };
+        let narrow = match (self.vex, encrypt) {
+            (true, _) => &bodies.narrow,
+            (false, true) => &SSE_ENCRYPT,
+            (false, false) => &SSE_DECRYPT,
+        };
 
-        // Each tweak is the one before it multiplied by alpha, so a
-        // group's worth is a chain of dependent shifts that the
-        // cipher would otherwise wait out. Two buffers, and the next
-        // group's tweaks worked out before the current group is run:
-        // the chain is on the integer ports and the cipher on the
-        // vector ones, so one covers the other.
-        let mut buf = [Tweaks::new(), Tweaks::new()];
-        let mut slot = 0usize;
-        let mut value = u128::from_le_bytes(*t);
-
+        let mut value = t;
         let blocks = data.len() / BLOCK;
         let base = data.as_mut_ptr();
-        // The widest body this processor has for as far as whole
-        // groups of that width reach, then the narrower one, then a
-        // body of exactly the blocks left.
+        // With a group of the wider width in it, the whole call is
+        // the wider loop's and what it leaves behind. Otherwise
+        // groups of the narrower width, then a body of exactly the
+        // blocks left.
         let mut done = 0;
         if self.wide && blocks >= WIDE_GROUP {
             // SAFETY: as for the bodies below: the instructions were
@@ -241,35 +171,18 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
             value = unsafe { long(bodies, rk, rounds, value, base, blocks) };
             done = blocks;
         }
-        let mut take = (blocks - done).min(GROUP);
-        value = if take <= AT_ONCE {
-            fill::<true>(&mut buf[slot], take, value)
-        } else {
-            fill::<false>(&mut buf[slot], take, value)
-        };
         while done < blocks {
-            let next = (blocks - done - take).min(GROUP);
-            if next > 0 {
-                value = fill::<false>(&mut buf[1 - slot], next, value);
-            }
+            let take = (blocks - done).min(GROUP);
             // SAFETY: the instructions were confirmed when the mode
             // was built, the schedule holds `rounds + 1` round keys,
-            // the blocks from `done` are exactly the ones this body
-            // handles and lie within `data`, and the buffer holds one
-            // tweak for each of them.
-            unsafe {
-                bodies.narrow[take - 1](
-                    rk,
-                    rounds,
-                    buf[slot].as_ptr(),
-                    base.add(done * BLOCK),
-                );
-            }
+            // and the blocks from `done` are exactly the ones this
+            // body handles and lie within `data`.
+            value = unsafe {
+                narrow[take - 1](rk, rounds, value, base.add(done * BLOCK))
+            };
             done += take;
-            slot = 1 - slot;
-            take = next;
         }
-        *t = value.to_le_bytes();
+        value
     }
 }
 
@@ -312,7 +225,7 @@ unsafe fn long(
         // left, under sixteen, so the tweaks read are among the
         // sixteen the loop wrote.
         unsafe {
-            bodies.narrow[take - 1](
+            bodies.kept[take - 1](
                 rk,
                 rounds,
                 tweaks.add(at * BLOCK),
@@ -332,18 +245,25 @@ unsafe fn long(
     u128::from_le_bytes(next)
 }
 
-/// A body: the round keys, the round count, the tweaks, the data.
-type Body = unsafe fn(*const u32, usize, *const u8, *mut u8);
+/// A body: the round keys, the round count, the first block's tweak,
+/// the data. Hands back the tweak after its last block.
+type Body = unsafe fn(*const u32, usize, u128, *mut u8) -> u128;
+
+/// A body that is given its tweaks: the round keys, the round count,
+/// the tweaks, the data.
+type Kept = unsafe fn(*const u32, usize, *const u8, *mut u8);
 
 /// The wider loop: the round keys, the round count, the tweak, the
 /// data, how many groups, and room for a group of tweaks, where it
 /// leaves the tweaks of the sixteen blocks after the last.
 type Run = unsafe fn(*const u32, usize, u128, *mut u8, usize, *mut u8);
 
-/// The bodies for one direction: the wider loop, and one for each
-/// count of blocks up to a group of the narrower width.
+/// The bodies for one direction: the wider loop, one for each count
+/// of blocks it can leave over, and one for each count up to a group
+/// of the narrower width in a call it has no part in.
 struct Bodies {
     wide: Run,
+    kept: [Kept; GROUP],
     narrow: [Body; GROUP],
 }
 
@@ -351,10 +271,141 @@ struct Bodies {
 /// offsets, each combined with its tweak, put through the rounds, and
 /// combined with its tweak again on the way to a single store.
 ///
+/// Written once and used in both directions.
+///
+/// # Where these tweaks are kept
+///
+/// In registers, and never in memory. A tweak is worked out as two
+/// words on the integer ports, which the cipher is not using, and
+/// each is copied to a vector register of its own as it is made.
+/// Left in a buffer for the body to read, as they once were, each
+/// was a store and a load more, and a body waited for the stores to
+/// land before its first load could be served: a call of one block
+/// cost six cycles of fifty-six more, and one of four ten of
+/// seventy-seven.
+///
+/// There are seven registers to spare and up to eight blocks. The
+/// last block's tweak is the one the chain ends on, so it is still in
+/// the two words when the rounds are done, and is built from them
+/// each time it is wanted, in the register the round keys go through.
+macro_rules! body {
+    // One block, whose tweak has a register to stay in and no chain
+    // to be the end of.
+    ($name:ident, $mid:literal, $last:literal) => {
+        /// # Safety
+        /// Requires AES-NI and AVX. `rk` must point at `rounds + 1`
+        /// round keys of the right direction and `data` at a block,
+        /// whose tweak `t` is.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            unsafe {
+                core::arch::asm!(
+                    "vmovdqu xmm0, [{data}]",
+                    "vmovq xmm9, {low}",
+                    "vpinsrq xmm9, xmm9, {high}, 1",
+                    "vpxor xmm0, xmm0, xmm9",
+                    "vpxor xmm0, xmm0, [{rk}]",
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        vex, "vmovdqu", "xmm8", $mid, $last, ["xmm0"]),
+                    "vpxor xmm0, xmm0, xmm9",
+                    "vmovdqu [{data}], xmm0",
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = in(reg) t as u64,
+                    high = in(reg) (t >> 64) as u64,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm8") _, out("xmm9") _,
+                    options(nostack),
+                );
+            }
+            super::alpha(t)
+        }
+    };
+    ($name:ident, $mid:literal, $last:literal,
+     [$(($r:literal, $off:literal, $t:literal)),+],
+     ($end:literal, $at:literal)) => {
+        /// # Safety
+        /// Requires AES-NI and AVX. `rk` must point at `rounds + 1`
+        /// round keys of the right direction and `data` at exactly
+        /// the blocks this body handles. `t` is the first one's
+        /// tweak.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            let (mut low, mut high) = (t as u64, (t >> 64) as u64);
+            unsafe {
+                core::arch::asm!(
+                    $(concat!("vmovdqu ", $r, ", [{data} + ", $off, "]"),)*
+                    concat!("vmovdqu ", $end, ", [{data} + ", $at, "]"),
+                    $(concat!(
+                        "vmovq ", $t, ", {low}\n",
+                        "vpinsrq ", $t, ", ", $t, ", {high}, 1\n",
+                        "mov {carry}, {high}\n",
+                        "sar {carry}, 63\n",
+                        "and {carry}, 0x87\n",
+                        "add {low}, {low}\n",
+                        "adc {high}, {high}\n",
+                        "xor {low}, {carry}\n",
+                        "vpxor ", $r, ", ", $r, ", ", $t),)*
+                    "vmovq xmm8, {low}",
+                    "vpinsrq xmm8, xmm8, {high}, 1",
+                    concat!("vpxor ", $end, ", ", $end, ", xmm8"),
+                    "vmovdqu xmm8, [{rk}]",
+                    $(concat!("vpxor ", $r, ", ", $r, ", xmm8"),)*
+                    concat!("vpxor ", $end, ", ", $end, ", xmm8"),
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        vex, "vmovdqu", "xmm8", $mid, $last,
+                        [$($r,)* $end]),
+                    "vmovq xmm8, {low}",
+                    "vpinsrq xmm8, xmm8, {high}, 1",
+                    $(concat!("vpxor ", $r, ", ", $r, ", ", $t),)*
+                    concat!("vpxor ", $end, ", ", $end, ", xmm8"),
+                    $(concat!("vmovdqu [{data} + ", $off, "], ", $r),)*
+                    concat!("vmovdqu [{data} + ", $at, "], ", $end),
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = inout(reg) low,
+                    high = inout(reg) high,
+                    carry = out(reg) _,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _,
+                    out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                    out("xmm6") _, out("xmm7") _, out("xmm8") _,
+                    out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _,
+                    out("xmm15") _,
+                    options(nostack),
+                );
+            }
+            // The words were left on the last block's tweak.
+            super::alpha(u128::from(high) << 64 | u128::from(low))
+        }
+    };
+}
+
+/// Defines one body that is given its tweaks: the listed registers,
+/// loaded from the listed offsets, each combined with its tweak, put
+/// through the rounds, and combined with its tweak again on the way
+/// to a single store.
+///
 /// Written once and used in both directions. Everything is in the
 /// VEX encoding, so no instruction destroys an input that is still
 /// wanted and the tweaks can be memory operands.
-macro_rules! body {
+///
+/// These are for the blocks left after the wider loop, which has
+/// their tweaks made already, and long enough ago to be read at once.
+/// Making them over again in a body of the other kind cost a call of
+/// twenty-four blocks eighteen cycles of a hundred and sixteen.
+macro_rules! kept {
     ($name:ident, $mid:literal, $last:literal,
      [$(($r:literal, $off:literal)),+]) => {
         /// # Safety
@@ -558,22 +609,98 @@ macro_rules! wide {
     };
 }
 
-/// Defines the eight narrower bodies and the wider loop, for one
+/// Defines the bodies of both kinds and the wider loop, for one
 /// direction.
 macro_rules! direction {
     ($table:ident, $mid:literal, $last:literal,
      $w1:ident, $w2:ident, $w3:ident, $w4:ident,
-     $w5:ident, $w6:ident, $w7:ident, $w8:ident, $wide:ident) => {
-        body!($w1, $mid, $last, [("xmm0", "0")]);
-        body!($w2, $mid, $last, [("xmm0", "0"), ("xmm1", "16")]);
+     $w5:ident, $w6:ident, $w7:ident, $w8:ident,
+     $k1:ident, $k2:ident, $k3:ident, $k4:ident,
+     $k5:ident, $k6:ident, $k7:ident, $k8:ident, $wide:ident) => {
+        body!($w1, $mid, $last);
+        body!($w2, $mid, $last, [("xmm0", "0", "xmm9")], ("xmm1", "16"));
         body!(
             $w3,
             $mid,
             $last,
-            [("xmm0", "0"), ("xmm1", "16"), ("xmm2", "32")]
+            [("xmm0", "0", "xmm9"), ("xmm1", "16", "xmm10")],
+            ("xmm2", "32")
         );
         body!(
             $w4,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11")
+            ],
+            ("xmm3", "48")
+        );
+        body!(
+            $w5,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12")
+            ],
+            ("xmm4", "64")
+        );
+        body!(
+            $w6,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13")
+            ],
+            ("xmm5", "80")
+        );
+        body!(
+            $w7,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14")
+            ],
+            ("xmm6", "96")
+        );
+        body!(
+            $w8,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14"),
+                ("xmm6", "96", "xmm15")
+            ],
+            ("xmm7", "112")
+        );
+        kept!($k1, $mid, $last, [("xmm0", "0")]);
+        kept!($k2, $mid, $last, [("xmm0", "0"), ("xmm1", "16")]);
+        kept!(
+            $k3,
+            $mid,
+            $last,
+            [("xmm0", "0"), ("xmm1", "16"), ("xmm2", "32")]
+        );
+        kept!(
+            $k4,
             $mid,
             $last,
             [
@@ -583,8 +710,8 @@ macro_rules! direction {
                 ("xmm3", "48")
             ]
         );
-        body!(
-            $w5,
+        kept!(
+            $k5,
             $mid,
             $last,
             [
@@ -595,8 +722,8 @@ macro_rules! direction {
                 ("xmm4", "64")
             ]
         );
-        body!(
-            $w6,
+        kept!(
+            $k6,
             $mid,
             $last,
             [
@@ -608,8 +735,8 @@ macro_rules! direction {
                 ("xmm5", "80")
             ]
         );
-        body!(
-            $w7,
+        kept!(
+            $k7,
             $mid,
             $last,
             [
@@ -622,8 +749,8 @@ macro_rules! direction {
                 ("xmm6", "96")
             ]
         );
-        body!(
-            $w8,
+        kept!(
+            $k8,
             $mid,
             $last,
             [
@@ -655,6 +782,7 @@ macro_rules! direction {
 
         static $table: Bodies = Bodies {
             wide: $wide,
+            kept: [$k1, $k2, $k3, $k4, $k5, $k6, $k7, $k8],
             narrow: [$w1, $w2, $w3, $w4, $w5, $w6, $w7, $w8],
         };
     };
@@ -672,6 +800,14 @@ direction!(
     encrypt6,
     encrypt7,
     encrypt8,
+    kept_encrypt1,
+    kept_encrypt2,
+    kept_encrypt3,
+    kept_encrypt4,
+    kept_encrypt5,
+    kept_encrypt6,
+    kept_encrypt7,
+    kept_encrypt8,
     wide_encrypt
 );
 
@@ -687,64 +823,246 @@ direction!(
     decrypt6,
     decrypt7,
     decrypt8,
+    kept_decrypt1,
+    kept_decrypt2,
+    kept_decrypt3,
+    kept_decrypt4,
+    kept_decrypt5,
+    kept_decrypt6,
+    kept_decrypt7,
+    kept_decrypt8,
     wide_decrypt
 );
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The tweaks in `tweaks`, of which the first `take` were written.
-    fn read(tweaks: &Tweaks, take: usize) -> [u128; WIDE_GROUP] {
-        core::array::from_fn(|i| {
-            if i >= take {
-                return 0;
+/// Defines one body in the encoding older than AVX; see `body!` for
+/// what it does and where its tweaks are kept.
+///
+/// An instruction there overwrites one of its operands and reads
+/// memory only where it is aligned, which the round keys and the
+/// data are not promised to be, so each comes through a register
+/// first. A tweak is put together from its two words by the unpack,
+/// the insert being newer than this encoding may assume. The last
+/// block's tweak has no register to be put together in, so it is
+/// combined a word at a time.
+macro_rules! sse_body {
+    // One block, whose tweak has a register to stay in and no chain
+    // to be the end of.
+    ($name:ident, $mid:literal, $last:literal) => {
+        /// # Safety
+        /// Requires AES-NI. `rk` must point at `rounds + 1` round
+        /// keys of the right direction and `data` at a block, whose
+        /// tweak `t` is.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            unsafe {
+                core::arch::asm!(
+                    "movdqu xmm0, [{data}]",
+                    "movq xmm9, {low}",
+                    "movq xmm8, {high}",
+                    "punpcklqdq xmm9, xmm8",
+                    "movdqu xmm8, [{rk}]",
+                    "pxor xmm0, xmm9",
+                    "pxor xmm0, xmm8",
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        legacy, "movdqu", "xmm8", $mid, $last, ["xmm0"]),
+                    "pxor xmm0, xmm9",
+                    "movdqu [{data}], xmm0",
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = in(reg) t as u64,
+                    high = in(reg) (t >> 64) as u64,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm8") _, out("xmm9") _,
+                    options(nostack),
+                );
             }
-            // SAFETY: the first `take` tweaks were written.
-            let block =
-                unsafe { tweaks.as_ptr().cast::<[u8; BLOCK]>().add(i).read() };
-            u128::from_le_bytes(block)
-        })
-    }
-
-    /// Values whose top bits, the ones that come back through the
-    /// polynomial, are nothing, everything and something between.
-    const STARTS: [u128; 5] = [
-        1,
-        u128::MAX,
-        0x80 << 120,
-        0xa5 << 120 | 0x0123_4567_89ab_cdef,
-        0x00ff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
-    ];
-
-    /// However a group's tweaks are stored, they are the chain: each
-    /// the one before multiplied by alpha, and the value handed back
-    /// the one after the last.
-    #[test]
-    fn every_fill_is_the_chain() {
-        for start in STARTS {
-            let mut chain = [0u128; WIDE_GROUP + 1];
-            chain[0] = start;
-            for i in 1..chain.len() {
-                chain[i] = super::super::alpha(chain[i - 1]);
-            }
-
-            // The single store needs AVX, as the bodies do.
-            let avx = std::is_x86_feature_detected!("avx");
-            for take in 0..=WIDE_GROUP {
-                let mut expected = [0u128; WIDE_GROUP];
-                expected[..take].copy_from_slice(&chain[..take]);
-                let mut tweaks = Tweaks::new();
-                let next = fill::<false>(&mut tweaks, take, start);
-                assert_eq!(next, chain[take], "{take}");
-                assert_eq!(read(&tweaks, take), expected, "{take}");
-                if avx {
-                    let mut tweaks = Tweaks::new();
-                    let next = fill::<true>(&mut tweaks, take, start);
-                    assert_eq!(next, chain[take], "{take} at once");
-                    assert_eq!(read(&tweaks, take), expected, "{take}");
-                }
-            }
+            super::alpha(t)
         }
-    }
+    };
+    ($name:ident, $mid:literal, $last:literal,
+     [$(($r:literal, $off:literal, $t:literal)),+],
+     ($end:literal, $at:literal)) => {
+        /// # Safety
+        /// Requires AES-NI. `rk` must point at `rounds + 1` round
+        /// keys of the right direction and `data` at exactly the
+        /// blocks this body handles. `t` is the first one's tweak.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            let (mut low, mut high) = (t as u64, (t >> 64) as u64);
+            unsafe {
+                core::arch::asm!(
+                    $(concat!("movdqu ", $r, ", [{data} + ", $off, "]"),)*
+                    concat!("movdqu ", $end, ", [{data} + ", $at, "]"),
+                    $(concat!(
+                        "movq ", $t, ", {low}\n",
+                        "movq xmm8, {high}\n",
+                        "punpcklqdq ", $t, ", xmm8\n",
+                        "mov {carry}, {high}\n",
+                        "sar {carry}, 63\n",
+                        "and {carry}, 0x87\n",
+                        "add {low}, {low}\n",
+                        "adc {high}, {high}\n",
+                        "xor {low}, {carry}\n",
+                        "pxor ", $r, ", ", $t),)*
+                    "movq xmm8, {low}",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movq xmm8, {high}",
+                    "pslldq xmm8, 8",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movdqu xmm8, [{rk}]",
+                    $(concat!("pxor ", $r, ", xmm8"),)*
+                    concat!("pxor ", $end, ", xmm8"),
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        legacy, "movdqu", "xmm8", $mid, $last,
+                        [$($r,)* $end]),
+                    $(concat!("pxor ", $r, ", ", $t),)*
+                    "movq xmm8, {low}",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movq xmm8, {high}",
+                    "pslldq xmm8, 8",
+                    concat!("pxor ", $end, ", xmm8"),
+                    $(concat!("movdqu [{data} + ", $off, "], ", $r),)*
+                    concat!("movdqu [{data} + ", $at, "], ", $end),
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = inout(reg) low,
+                    high = inout(reg) high,
+                    carry = out(reg) _,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _,
+                    out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                    out("xmm6") _, out("xmm7") _, out("xmm8") _,
+                    out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _,
+                    out("xmm15") _,
+                    options(nostack),
+                );
+            }
+            // The words were left on the last block's tweak.
+            super::alpha(u128::from(high) << 64 | u128::from(low))
+        }
+    };
 }
+
+/// Defines the eight bodies in the older encoding, for one
+/// direction.
+macro_rules! sse_direction {
+    ($table:ident, $mid:literal, $last:literal,
+     $w1:ident, $w2:ident, $w3:ident, $w4:ident,
+     $w5:ident, $w6:ident, $w7:ident, $w8:ident) => {
+        sse_body!($w1, $mid, $last);
+        sse_body!($w2, $mid, $last, [("xmm0", "0", "xmm9")], ("xmm1", "16"));
+        sse_body!(
+            $w3,
+            $mid,
+            $last,
+            [("xmm0", "0", "xmm9"), ("xmm1", "16", "xmm10")],
+            ("xmm2", "32")
+        );
+        sse_body!(
+            $w4,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11")
+            ],
+            ("xmm3", "48")
+        );
+        sse_body!(
+            $w5,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12")
+            ],
+            ("xmm4", "64")
+        );
+        sse_body!(
+            $w6,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13")
+            ],
+            ("xmm5", "80")
+        );
+        sse_body!(
+            $w7,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14")
+            ],
+            ("xmm6", "96")
+        );
+        sse_body!(
+            $w8,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14"),
+                ("xmm6", "96", "xmm15")
+            ],
+            ("xmm7", "112")
+        );
+
+        static $table: [Body; GROUP] = [$w1, $w2, $w3, $w4, $w5, $w6, $w7, $w8];
+    };
+}
+
+sse_direction!(
+    SSE_ENCRYPT,
+    "aesenc",
+    "aesenclast",
+    sse_encrypt1,
+    sse_encrypt2,
+    sse_encrypt3,
+    sse_encrypt4,
+    sse_encrypt5,
+    sse_encrypt6,
+    sse_encrypt7,
+    sse_encrypt8
+);
+
+sse_direction!(
+    SSE_DECRYPT,
+    "aesdec",
+    "aesdeclast",
+    sse_decrypt1,
+    sse_decrypt2,
+    sse_decrypt3,
+    sse_decrypt4,
+    sse_decrypt5,
+    sse_decrypt6,
+    sse_decrypt7,
+    sse_decrypt8
+);

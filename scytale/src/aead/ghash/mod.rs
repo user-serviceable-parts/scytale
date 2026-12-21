@@ -172,7 +172,20 @@ pub(crate) struct Ghash {
     /// group of blocks at once. Built the first time a group turns
     /// up, so that short messages never pay for it.
     powers: Option<[[u64; 2]; MAX_GROUP]>,
+    /// Whole blocks taken in and not yet multiplied, where the
+    /// multiply takes a run of any length under one reduction: see
+    /// [`Ghash::keeps`].
+    ///
+    /// Each is its bytes as they came, as two words: the hash is
+    /// wiped when it goes, and that is done a word at a time here
+    /// and was a byte at a time for bytes, which cost a short
+    /// message as much as hashing it.
+    kept: [[u64; 2]; KEPT],
+    held: usize,
 }
+
+/// How many blocks a hash keeps before it multiplies them in.
+const KEPT: usize = 8;
 
 // The subkey is the key of the hash: anyone holding it can forge a
 // tag under the cipher key it came from, so it goes when the hash
@@ -183,6 +196,8 @@ impl Drop for Ghash {
         self.y.zeroize();
         self.block.zeroize();
         self.used.zeroize();
+        self.kept.zeroize();
+        self.held.zeroize();
         if let Some((_, prepared)) = self.fast.as_mut() {
             prepared.zeroize();
         }
@@ -196,7 +211,69 @@ impl Drop for Ghash {
 
 impl ZeroizeOnDrop for Ghash {}
 
+/// A subkey with everything a hash under it works out from it, done
+/// once: for a mode that hashes many messages under one key, each of
+/// which would otherwise prepare the subkey again and, on meeting a
+/// group of blocks, its powers. On x86-64 that was a thousand cycles
+/// a message, as much as hashing a kilobyte.
+#[derive(Clone)]
+pub(crate) struct Subkey {
+    h: [u64; 2],
+    fast: Option<(arch::Multiply, [u64; 2])>,
+    powers: Option<[[u64; 2]; MAX_GROUP]>,
+}
+
+// As the hash's own: the subkey is enough to forge a tag.
+impl Drop for Subkey {
+    fn drop(&mut self) {
+        self.h.zeroize();
+        if let Some((_, prepared)) = self.fast.as_mut() {
+            prepared.zeroize();
+        }
+        if let Some(powers) = self.powers.as_mut() {
+            for power in powers.iter_mut() {
+                power.zeroize();
+            }
+        }
+    }
+}
+
+impl ZeroizeOnDrop for Subkey {}
+
+impl Subkey {
+    /// Prepares subkey `h`, which is one block, for the best
+    /// multiplication `ctx` allows.
+    pub(crate) fn new(ctx: Context, h: &[u8]) -> Self {
+        debug_assert_eq!(h.len(), BLOCK);
+        let h = [halve(&h[..8]), halve(&h[8..])];
+        let fast = features::choose(ctx, KERNELS)
+            .and_then(arch::Multiply::of)
+            .map(|m| (m, m.prepare(&h)));
+        // The powers only where there is a multiply that takes a
+        // group of blocks at once.
+        let powers = fast
+            .as_ref()
+            .filter(|(fast, _)| fast.group() > 1)
+            .map(|(fast, prepared)| powers_of(*fast, prepared));
+        Subkey { h, fast, powers }
+    }
+}
+
 impl Ghash {
+    /// Starts a hash under a subkey already prepared.
+    pub(crate) fn under(key: &Subkey) -> Self {
+        Ghash {
+            h: key.h,
+            y: [0, 0],
+            block: [0; BLOCK],
+            used: 0,
+            fast: key.fast,
+            powers: key.powers,
+            kept: [[0; 2]; KEPT],
+            held: 0,
+        }
+    }
+
     /// Starts a hash under subkey `h`, which is one block, with the
     /// best multiplication `ctx` allows.
     pub(crate) fn new(ctx: Context, h: &[u8]) -> Self {
@@ -211,6 +288,8 @@ impl Ghash {
                 .and_then(arch::Multiply::of)
                 .map(|m| (m, m.prepare(&h))),
             powers: None,
+            kept: [[0; 2]; KEPT],
+            held: 0,
         }
     }
 
@@ -230,13 +309,23 @@ impl Ghash {
                 return;
             }
             let block = self.block;
-            self.absorb(&block);
+            self.take(&block);
             self.used = 0;
+        }
+        // What is kept goes in before anything that follows it, so
+        // it is made up to a run from the front of the data.
+        if self.held > 0 {
+            let (whole, _) = data.as_chunks::<BLOCK>();
+            let take = whole.len().min(KEPT - self.held);
+            for block in &whole[..take] {
+                self.keep(block);
+            }
+            data = &data[take * BLOCK..];
         }
         let data = self.absorb_groups(data);
         let mut blocks = data.chunks_exact(BLOCK);
         for block in &mut blocks {
-            self.absorb(block);
+            self.take(block);
         }
         let rest = blocks.remainder();
         self.block[..rest.len()].copy_from_slice(rest);
@@ -251,7 +340,7 @@ impl Ghash {
         if self.used > 0 {
             let mut block = self.block;
             block[self.used..].fill(0);
-            self.absorb(&block);
+            self.take(&block);
             self.used = 0;
         }
     }
@@ -259,10 +348,69 @@ impl Ghash {
     /// The hash so far. Every field must have been padded first.
     pub(crate) fn finish(&self) -> [u8; BLOCK] {
         debug_assert_eq!(self.used, 0);
+        let mut y = self.y;
+        self.run(&mut y);
         let mut out = [0u8; BLOCK];
-        out[..8].copy_from_slice(&self.y[0].to_be_bytes());
-        out[8..BLOCK].copy_from_slice(&self.y[1].to_be_bytes());
+        out[..8].copy_from_slice(&y[0].to_be_bytes());
+        out[8..BLOCK].copy_from_slice(&y[1].to_be_bytes());
         out
+    }
+
+    /// Whether whole blocks are kept and multiplied in as a run.
+    ///
+    /// Where the multiply takes any number of blocks under one
+    /// reduction and the subkey's powers are made already, a block
+    /// waits for the ones after it: the end of a message, and the
+    /// lengths after that, then cost one reduction and not one each.
+    /// A message of four blocks took five multiplications in turn,
+    /// each waiting on the last, and they were half its cost.
+    fn keeps(&self) -> bool {
+        cfg!(target_arch = "x86_64")
+            && self.fast.is_some()
+            && self.powers.is_some()
+    }
+
+    /// Takes in one whole block, now or with the run it is kept for.
+    fn take(&mut self, block: &[u8]) {
+        if !self.keeps() {
+            self.absorb(block);
+            return;
+        }
+        self.keep(block);
+    }
+
+    /// Keeps one whole block, and multiplies the run in once it is
+    /// as long as a run gets.
+    fn keep(&mut self, block: &[u8]) {
+        let word = |half: &[u8]| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(half);
+            u64::from_ne_bytes(bytes)
+        };
+        self.kept[self.held] = [word(&block[..8]), word(&block[8..BLOCK])];
+        self.held += 1;
+        if self.held == KEPT {
+            self.settle();
+        }
+    }
+
+    /// Multiplies in whatever is kept.
+    fn settle(&mut self) {
+        let mut y = self.y;
+        self.run(&mut y);
+        self.y = y;
+        self.held = 0;
+    }
+
+    /// The blocks kept, multiplied into `y` as one run.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    fn run(&self, y: &mut [u64; 2]) {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some((fast, _)), Some(powers), true) =
+            (&self.fast, &self.powers, self.held > 0)
+        {
+            fast.multiply_run(y, powers, &self.kept[..self.held]);
+        }
     }
 
     /// Adds as many whole groups of blocks as `data` holds, and

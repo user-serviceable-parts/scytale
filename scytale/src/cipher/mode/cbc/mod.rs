@@ -406,10 +406,21 @@ where
                 return Ok(());
             }
         }
+        // Each block is chained from the one before it where that
+        // lies, and the chain kept here is written once, at the end.
+        // Copied aside after every block, the chain went through
+        // memory three times a block and not twice, and each time is
+        // a wait the next block cannot start before: a quarter of
+        // the cost of a block where the cipher is the processor's own.
+        let mut last: Option<&C::Block> = None;
         for block in blocks {
-            xor(block.as_mut(), self.chain.as_ref());
+            let chain = last.unwrap_or(&self.chain);
+            xor(block.as_mut(), chain.as_ref());
             self.cipher.encrypt_one(block);
-            self.chain = *block;
+            last = Some(&*block);
+        }
+        if let Some(last) = last {
+            self.chain = *last;
         }
         Ok(())
     }

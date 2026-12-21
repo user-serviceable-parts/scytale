@@ -119,7 +119,31 @@ impl Multiply {
         // function, which a release build removes.
         assert_eq!(blocks.len(), GROUP * super::BLOCK);
         // SAFETY: as for `multiply`, and the length was just checked.
-        unsafe { multiply_group(value, powers, blocks) }
+        unsafe { multiply_run(value, powers, blocks) }
+    }
+
+    /// Multiplies in the whole of `blocks`, which is one block to
+    /// [`group`](Multiply::group) of them, under one reduction. Each
+    /// is a block's bytes as they came, held as two words.
+    pub(crate) fn multiply_run(
+        self,
+        value: &mut [u64; 2],
+        powers: &[[u64; 2]; super::MAX_GROUP],
+        blocks: &[[u64; 2]],
+    ) {
+        // Checked here for the reason `multiply_group` gives: the
+        // loop walks the blocks and the powers from pointers.
+        assert!((1..=GROUP).contains(&blocks.len()));
+        // SAFETY: two words are sixteen bytes wherever they lie, and
+        // any byte of a word may be read as one.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                blocks.as_ptr().cast::<u8>(),
+                blocks.len() * super::BLOCK,
+            )
+        };
+        // SAFETY: as for `multiply`, and the length was just checked.
+        unsafe { multiply_run(value, powers, bytes) }
     }
 }
 
@@ -186,27 +210,27 @@ unsafe fn multiply(value: &mut [u64; 2], h: &[u64; 2]) {
     }
 }
 
-/// Multiplies in the whole of `blocks`, which is [`GROUP`] blocks,
-/// leaving the running hash in `value`.
+/// Multiplies in the whole of `blocks`, which is one block to
+/// [`GROUP`] of them, leaving the running hash in `value`.
 ///
-/// The eight products are accumulated unreduced, in three registers
+/// The products are accumulated unreduced, in three registers
 /// holding the low, middle and high thirds of the 256-bit sum, and
 /// reduced once at the end. Nothing in the loop depends on the
 /// iteration before it, so the multiplier stays busy.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and SSSE3, and `blocks` must be exactly
-/// [`GROUP`] blocks long. `powers` holds the prepared powers of the
-/// subkey, `H` first, so the last block meets `H` and the first meets
-/// `H^8`.
-unsafe fn multiply_group(
+/// Requires `pclmulqdq` and SSSE3, and `blocks` must be one to
+/// [`GROUP`] whole blocks. `powers` holds the prepared powers of the
+/// subkey, `H` first, so the last block meets `H` and the first the
+/// power that is the number of blocks.
+unsafe fn multiply_run(
     value: &mut [u64; 2],
     powers: &[[u64; 2]; super::MAX_GROUP],
     blocks: &[u8],
 ) {
     unsafe {
-        debug_assert_eq!(blocks.len(), GROUP * super::BLOCK);
-        let count = GROUP as u32;
+        let count = (blocks.len() / super::BLOCK) as u32;
+        debug_assert!((1..=GROUP as u32).contains(&count));
         core::arch::asm!(
             "movdqu    xmm7, [{reverse}]",
             "pxor      xmm0, xmm0",
@@ -272,7 +296,7 @@ unsafe fn multiply_group(
             value = in(reg) value.as_mut_ptr(),
             // The first block meets the highest power, so this walks
             // backwards through the table.
-            powers = inout(reg) powers.as_ptr().add(GROUP - 1) => _,
+            powers = inout(reg) powers.as_ptr().add(count as usize - 1) => _,
             blocks = inout(reg) blocks.as_ptr() => _,
             count = inout(reg) count => _,
             reverse = in(reg) REVERSE.as_ptr(),

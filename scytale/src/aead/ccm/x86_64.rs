@@ -41,8 +41,9 @@
 //!
 //! # Availability
 //!
-//! [`Engine::of`] asks for AES-NI and AVX: the loop is written in the
-//! VEX encoding, for its three-operand forms.
+//! [`Engine::of`] asks for AES-NI. The loop is written in the VEX
+//! encoding, for its three-operand forms, and again in the older
+//! one for a processor without AVX.
 
 #![allow(unsafe_code)]
 
@@ -57,28 +58,38 @@ const BLOCK: usize = 16;
 /// The interleaved loop, and how to reach the key it runs under.
 pub(crate) struct Engine<C> {
     keys: Keys<C>,
+    /// Whether the processor has AVX, and so which encoding runs.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only the
 /// way to reach one's round keys, so this clones whatever `C` is.
 impl<C> Clone for Engine<C> {
     fn clone(&self) -> Self {
-        Engine { keys: self.keys }
+        Engine {
+            keys: self.keys,
+            vex: self.vex,
+        }
     }
 }
 
 impl<C: BlockCipher> Engine<C> {
     /// The engine `kernel` names, or `None` where it is not one of
     /// this file's or `C` is not a cipher it is written for. Both of
-    /// the AES kernels run this loop: a chain has nothing for wider
-    /// registers to do. That the processor has the instructions is
+    /// the AES kernels with AVX run the one loop: a chain has nothing
+    /// for wider registers to do. That the processor has the instructions is
     /// settled by whoever chose the kernel, from its row in counter
     /// mode's list.
     pub(crate) fn of(chosen: Chosen<Kernel>) -> Option<Self> {
-        match chosen.kernel() {
-            Kernel::Vaes | Kernel::Aesni => Some(Engine { keys: keys::<C>()? }),
-            _ => None,
-        }
+        let vex = match chosen.kernel() {
+            Kernel::Vaes | Kernel::Aesni => true,
+            Kernel::Sse => false,
+            _ => return None,
+        };
+        Some(Engine {
+            keys: keys::<C>()?,
+            vex,
+        })
     }
 
     /// Starts a message. `a0` is counter zero and `b0` the MAC's
@@ -102,6 +113,7 @@ impl<C: BlockCipher> Engine<C> {
         // SAFETY: the instructions were confirmed when the engine was
         // built, the schedule holds `rounds + 1` round keys, and
         // there is room for the four blocks written.
+        let first = if self.vex { first } else { first_sse };
         unsafe {
             first(
                 schedule.keys(),
@@ -157,7 +169,12 @@ impl<C: BlockCipher> Engine<C> {
         if blocks == 0 || room <= blocks as u64 {
             return false;
         }
-        let run = if encrypt { seal } else { open };
+        let run = match (self.vex, encrypt) {
+            (true, true) => seal,
+            (true, false) => open,
+            (false, true) => seal_sse,
+            (false, false) => open_sse,
+        };
         // SAFETY: the instructions were confirmed when the engine was
         // built, the schedule holds `rounds + 1` round keys, `data` is
         // `blocks` whole blocks with at least one, and the counter's
@@ -331,6 +348,167 @@ ccm_loop!(
 );
 ccm_loop!(
     open,
+    "xmm4",
+    "Decrypts a run of blocks and takes the MAC over what they are."
+);
+
+/// [`first`] in the encoding older than AVX.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys, and
+/// `out` at room for four blocks.
+unsafe fn first_sse(
+    rk: *const u32,
+    rounds: usize,
+    a0: [u64; 2],
+    b0: [u64; 2],
+    out: *mut u8,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movq xmm0, {al}",
+            "movq xmm3, {ah}",
+            "punpcklqdq xmm0, xmm3",
+            "movq xmm1, {bl}",
+            "movq xmm3, {bh}",
+            "punpcklqdq xmm1, xmm3",
+            // Counter one: the counter field is big-endian, so its
+            // low byte is the block's last, the top of the high word.
+            "bts {ah}, 56",
+            "movq xmm2, {al}",
+            "movq xmm3, {ah}",
+            "punpcklqdq xmm2, xmm3",
+            "movdqu [{out} + 32], xmm2",
+            "movdqu xmm8, [{rk}]",
+            "pxor xmm0, xmm8",
+            "pxor xmm1, xmm8",
+            "pxor xmm2, xmm8",
+            crate::cipher::aes::x86_64::straight_rounds!(
+                legacy, "movdqu", "xmm8", "aesenc", "aesenclast",
+                ["xmm0", "xmm1", "xmm2"]),
+            "movdqu [{out}], xmm0",
+            "movdqu [{out} + 16], xmm1",
+            "movdqu [{out} + 48], xmm2",
+            rk = in(reg) rk,
+            nr = in(reg) rounds,
+            last = in(reg) rk.add(4 * rounds),
+            al = in(reg) a0[0],
+            ah = inout(reg) a0[1] => _,
+            bl = in(reg) b0[0],
+            bh = in(reg) b0[1],
+            out = in(reg) out,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm8") _,
+            options(nostack),
+        );
+    }
+}
+
+/// [`ccm_loop`] in the encoding older than AVX. An instruction there
+/// overwrites one of its operands and reads memory only where it is
+/// aligned, which the round keys and the data are not promised to
+/// be, so each comes through a register first, off the chain's path.
+/// The counter goes into its block by a shift and an OR, the insert
+/// being newer than this encoding may assume: the block is kept with
+/// its last four bytes clear for that.
+macro_rules! ccm_loop_sse {
+    ($name:ident, $plain:literal, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// # Safety
+        /// As the loop in the newer encoding, less AVX.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            chain: *mut u8,
+            counter: *const u8,
+            ahead: *mut u8,
+            data: *mut u8,
+            blocks: usize,
+            low: u32,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    "movdqu xmm2, [{rk}]",
+                    "movdqu xmm9, [{last}]",
+                    "movdqa xmm8, xmm9",
+                    "pxor xmm8, xmm2",
+                    "movdqu xmm7, [{counter}]",
+                    "pslldq xmm7, 4",
+                    "psrldq xmm7, 4",
+                    "pxor xmm6, xmm6",
+                    "movdqu xmm0, [{chain}]",
+                    "pxor xmm0, xmm9",
+                    "aesdeclast xmm0, xmm6",
+                    "movdqu xmm1, [{ahead}]",
+                    "3:",
+                    // This block, under the keystream in hand.
+                    "movdqu xmm3, [{data}]",
+                    "movdqa xmm4, xmm3",
+                    "pxor xmm4, xmm1",
+                    "movdqu [{data}], xmm4",
+                    // The previous MAC block's last round, with this
+                    // plaintext block and the first round key folded
+                    // into its key.
+                    "movdqa xmm5, xmm8",
+                    concat!("pxor xmm5, ", $plain),
+                    "aesenclast xmm0, xmm5",
+                    // The next keystream block, and this MAC block's
+                    // rounds beside its own.
+                    "inc {low:e}",
+                    "mov {t:e}, {low:e}",
+                    "bswap {t:e}",
+                    "movd xmm1, {t:e}",
+                    "pslldq xmm1, 12",
+                    "por xmm1, xmm7",
+                    "pxor xmm1, xmm2",
+                    "lea {k}, [{rk} + 16]",
+                    "mov {n}, {nr}",
+                    "2:",
+                    "movdqu xmm5, [{k}]",
+                    "aesenc xmm0, xmm5",
+                    "aesenc xmm1, xmm5",
+                    "add {k}, 16",
+                    "dec {n}",
+                    "jnz 2b",
+                    "aesenclast xmm1, xmm9",
+                    "add {data}, 16",
+                    "dec {blocks}",
+                    "jnz 3b",
+                    "aesenclast xmm0, xmm9",
+                    "movdqu [{chain}], xmm0",
+                    "movdqu [{ahead}], xmm1",
+                    rk = in(reg) rk,
+                    last = in(reg) rk.add(4 * rounds),
+                    nr = in(reg) rounds - 1,
+                    chain = in(reg) chain,
+                    counter = in(reg) counter,
+                    ahead = in(reg) ahead,
+                    data = inout(reg) data => _,
+                    blocks = inout(reg) blocks => _,
+                    low = inout(reg) low => _,
+                    t = out(reg) _,
+                    k = out(reg) _,
+                    n = out(reg) _,
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _,
+                    out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                    out("xmm6") _, out("xmm7") _, out("xmm8") _,
+                    out("xmm9") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+ccm_loop_sse!(
+    seal_sse,
+    "xmm3",
+    "Encrypts a run of blocks and takes the MAC over what they were."
+);
+ccm_loop_sse!(
+    open_sse,
     "xmm4",
     "Decrypts a run of blocks and takes the MAC over what they are."
 );

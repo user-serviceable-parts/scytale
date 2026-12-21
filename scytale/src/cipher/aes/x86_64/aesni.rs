@@ -147,6 +147,40 @@ pub(super) unsafe fn decrypt_blocks(keys: &RoundKeys, data: &mut [u8]) {
     }
 }
 
+/// Encrypts a whole number of blocks under round keys given as a
+/// mode's loop holds them, for a mode that has no loop of its own
+/// in this encoding for the direction that does not chain.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` encryption round
+/// keys, and `data.len()` must be a multiple of 16.
+pub(crate) unsafe fn encrypt_under(
+    rk: *const u32,
+    rounds: usize,
+    data: &mut [u8],
+) {
+    let tails = [
+        encrypt1, encrypt2, encrypt3, encrypt4, encrypt5, encrypt6, encrypt7,
+    ];
+    unsafe { run(rk, rounds, data, encrypt8, tails) }
+}
+
+/// [`encrypt_under`], the other way.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` decryption round
+/// keys, and `data.len()` must be a multiple of 16.
+pub(crate) unsafe fn decrypt_under(
+    rk: *const u32,
+    rounds: usize,
+    data: &mut [u8],
+) {
+    let tails = [
+        decrypt1, decrypt2, decrypt3, decrypt4, decrypt5, decrypt6, decrypt7,
+    ];
+    unsafe { run(rk, rounds, data, decrypt8, tails) }
+}
+
 /// A body that processes `n` blocks at `data`.
 type Body = unsafe fn(*const u32, usize, *mut u8);
 

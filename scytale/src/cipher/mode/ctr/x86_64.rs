@@ -109,6 +109,9 @@ pub(crate) struct Engine<C> {
     keys: Keys<C>,
     /// Whether the wider loop can run here as well.
     wide: bool,
+    /// Whether the processor has AVX, which every loop here but the
+    /// ones in the older encoding is written in.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -119,6 +122,7 @@ impl<C> Clone for Engine<C> {
         Engine {
             keys: self.keys,
             wide: self.wide,
+            vex: self.vex,
         }
     }
 }
@@ -127,10 +131,10 @@ impl<C: BlockCipher> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        if self.wide {
-            Kernel::Vaes
-        } else {
-            Kernel::Aesni
+        match (self.vex, self.wide) {
+            (false, _) => Kernel::Sse,
+            (true, true) => Kernel::Vaes,
+            (true, false) => Kernel::Aesni,
         }
     }
 
@@ -139,14 +143,16 @@ impl<C: BlockCipher> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        let wide = match kernel {
-            Kernel::Vaes => true,
-            Kernel::Aesni => false,
+        let (vex, wide) = match kernel {
+            Kernel::Vaes => (true, true),
+            Kernel::Aesni => (true, false),
+            Kernel::Sse => (false, false),
             _ => return None,
         };
         Some(Engine {
             keys: keys::<C>()?,
             wide,
+            vex,
         })
     }
 
@@ -204,12 +210,17 @@ impl<C: BlockCipher> Engine<C> {
             }
         }
 
+        let (narrow, tails) = if self.vex {
+            (narrow_groups as Groups, &TAILS)
+        } else {
+            (sse_groups as Groups, &SSE_TAILS)
+        };
         let groups = rest.len() / SPAN;
         if groups > 0 {
             let (whole, tail) = rest.split_at_mut(groups * SPAN);
             // SAFETY: as above, at the narrower width.
             unsafe {
-                narrow_groups(
+                narrow(
                     rk,
                     rounds,
                     counter.as_ptr(),
@@ -235,7 +246,7 @@ impl<C: BlockCipher> Engine<C> {
             // the table, with `now` exactly that many blocks, none
             // of whose counters carries.
             unsafe {
-                TAILS[blocks - 1](
+                tails[blocks - 1](
                     rk,
                     rounds,
                     counter.as_ptr(),
@@ -1061,6 +1072,261 @@ tail!(
     ]
 );
 
+/// A loop over whole groups: the round keys, the round count, the
+/// counter block, the data and how many groups.
+type Groups = unsafe fn(*const u32, usize, *const u8, *mut u8, usize);
+
+/// A body for a fixed number of blocks: the round keys, the round
+/// count, the counter block and the data.
+type Tail = unsafe fn(*const u32, usize, *const u8, *mut u8);
+
 /// The bodies by block count, so a tail of `n` blocks is one pass.
-static TAILS: [unsafe fn(*const u32, usize, *const u8, *mut u8); 7] =
-    [tail1, tail2, tail3, tail4, tail5, tail6, tail7];
+static TAILS: [Tail; 7] = [tail1, tail2, tail3, tail4, tail5, tail6, tail7];
+
+// The same without AVX, in the older encoding: for a processor that
+// has the AES instructions and not that. An instruction there
+// overwrites one of its operands, so each block's counter is a copy
+// of the base before anything is added to it, and it reads memory
+// only where that is aligned, which the tables here are and the
+// round keys and the data are not promised to be.
+//
+// These turn the counter round, add to it as a word and turn it
+// back, every time. That is two more instructions a block than
+// adding to its last byte where it lies, and no path to keep for the
+// group that would carry.
+
+/// What each register adds to the base counter once it is turned
+/// round, and after those what the base moves on by for a group.
+static SSE_OFFSETS: At16<[u32; 4 * (REGISTERS + 1)]> = {
+    let mut w = [0u32; 4 * (REGISTERS + 1)];
+    let mut i = 0;
+    while i < REGISTERS {
+        w[4 * i] = i as u32;
+        i += 1;
+    }
+    w[4 * REGISTERS] = GROUP as u32;
+    At16(w)
+};
+
+/// Defines a body in the older encoding for a fixed number of
+/// blocks: the listed registers, each with the offset of its counter
+/// in [`SSE_OFFSETS`] and of its block in the data.
+macro_rules! sse_tail {
+    ($name:ident, [$(($r:literal, $off:literal)),+]) => {
+        /// # Safety
+        /// Requires AES-NI and SSSE3; `rk` must point at
+        /// `rounds + 1` round keys, `counter` at a block, and `data`
+        /// at the blocks this body handles.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            counter: *const u8,
+            data: *mut u8,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    "movdqa xmm10, [{reverse}]",
+                    "movdqu xmm9, [{counter}]",
+                    "pshufb xmm9, xmm10",
+                    $(concat!(
+                        "movdqa ", $r, ", xmm9\n",
+                        "paddd ", $r, ", [{offs} + ", $off, "]\n",
+                        "pshufb ", $r, ", xmm10"),)+
+                    "movdqu xmm8, [{rk}]",
+                    $(concat!("pxor ", $r, ", xmm8"),)+
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        legacy, "movdqu", "xmm8", "aesenc", "aesenclast",
+                        [$($r),+]),
+                    $(concat!(
+                        "movdqu xmm8, [{data} + ", $off, "]\n",
+                        "pxor ", $r, ", xmm8\n",
+                        "movdqu [{data} + ", $off, "], ", $r),)+
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    counter = in(reg) counter,
+                    data = in(reg) data,
+                    offs = in(reg) SSE_OFFSETS.0.as_ptr(),
+                    reverse = in(reg) REVERSE.0.as_ptr(),
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _,
+                    out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                    out("xmm6") _, out("xmm8") _, out("xmm9") _,
+                    out("xmm10") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+sse_tail!(sse_tail1, [("xmm0", "0")]);
+sse_tail!(sse_tail2, [("xmm0", "0"), ("xmm1", "16")]);
+sse_tail!(sse_tail3, [("xmm0", "0"), ("xmm1", "16"), ("xmm2", "32")]);
+sse_tail!(
+    sse_tail4,
+    [
+        ("xmm0", "0"),
+        ("xmm1", "16"),
+        ("xmm2", "32"),
+        ("xmm3", "48")
+    ]
+);
+sse_tail!(
+    sse_tail5,
+    [
+        ("xmm0", "0"),
+        ("xmm1", "16"),
+        ("xmm2", "32"),
+        ("xmm3", "48"),
+        ("xmm4", "64")
+    ]
+);
+sse_tail!(
+    sse_tail6,
+    [
+        ("xmm0", "0"),
+        ("xmm1", "16"),
+        ("xmm2", "32"),
+        ("xmm3", "48"),
+        ("xmm4", "64"),
+        ("xmm5", "80")
+    ]
+);
+sse_tail!(
+    sse_tail7,
+    [
+        ("xmm0", "0"),
+        ("xmm1", "16"),
+        ("xmm2", "32"),
+        ("xmm3", "48"),
+        ("xmm4", "64"),
+        ("xmm5", "80"),
+        ("xmm6", "96")
+    ]
+);
+
+/// The bodies in the older encoding by block count.
+static SSE_TAILS: [Tail; 7] = [
+    sse_tail1, sse_tail2, sse_tail3, sse_tail4, sse_tail5, sse_tail6, sse_tail7,
+];
+
+/// Whole groups of eight blocks in the older encoding.
+///
+/// # Safety
+/// Requires AES-NI and SSSE3; `rk` must point at `rounds + 1` round
+/// keys, `counter` at a block, and `data` at `groups * 128` writable
+/// bytes, with `groups >= 1` and the counter's last four bytes not
+/// carrying within them.
+unsafe fn sse_groups(
+    rk: *const u32,
+    rounds: usize,
+    counter: *const u8,
+    data: *mut u8,
+    groups: usize,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movdqa xmm10, [{reverse}]",
+            "movdqu xmm9, [{counter}]",
+            "pshufb xmm9, xmm10",
+            "3:",
+            "movdqa xmm0, xmm9",
+            "movdqa xmm1, xmm9",
+            "movdqa xmm2, xmm9",
+            "movdqa xmm3, xmm9",
+            "movdqa xmm4, xmm9",
+            "movdqa xmm5, xmm9",
+            "movdqa xmm6, xmm9",
+            "movdqa xmm7, xmm9",
+            "paddd xmm1, [{offs} + 16]",
+            "paddd xmm2, [{offs} + 32]",
+            "paddd xmm3, [{offs} + 48]",
+            "paddd xmm4, [{offs} + 64]",
+            "paddd xmm5, [{offs} + 80]",
+            "paddd xmm6, [{offs} + 96]",
+            "paddd xmm7, [{offs} + 112]",
+            "paddd xmm9, [{offs} + 128]",
+            "movdqu xmm8, [{rk}]",
+            "pshufb xmm0, xmm10",
+            "pshufb xmm1, xmm10",
+            "pshufb xmm2, xmm10",
+            "pshufb xmm3, xmm10",
+            "pshufb xmm4, xmm10",
+            "pshufb xmm5, xmm10",
+            "pshufb xmm6, xmm10",
+            "pshufb xmm7, xmm10",
+            "pxor xmm0, xmm8",
+            "pxor xmm1, xmm8",
+            "pxor xmm2, xmm8",
+            "pxor xmm3, xmm8",
+            "pxor xmm4, xmm8",
+            "pxor xmm5, xmm8",
+            "pxor xmm6, xmm8",
+            "pxor xmm7, xmm8",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "2:",
+            "movdqu xmm8, [{k}]",
+            "aesenc xmm0, xmm8",
+            "aesenc xmm1, xmm8",
+            "aesenc xmm2, xmm8",
+            "aesenc xmm3, xmm8",
+            "aesenc xmm4, xmm8",
+            "aesenc xmm5, xmm8",
+            "aesenc xmm6, xmm8",
+            "aesenc xmm7, xmm8",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 2b",
+            "movdqu xmm8, [{k}]",
+            "aesenclast xmm0, xmm8",
+            "aesenclast xmm1, xmm8",
+            "aesenclast xmm2, xmm8",
+            "aesenclast xmm3, xmm8",
+            "aesenclast xmm4, xmm8",
+            "aesenclast xmm5, xmm8",
+            "aesenclast xmm6, xmm8",
+            "aesenclast xmm7, xmm8",
+            "movdqu xmm8, [{data}]",
+            "pxor xmm0, xmm8",
+            "movdqu [{data}], xmm0",
+            "movdqu xmm8, [{data} + 16]",
+            "pxor xmm1, xmm8",
+            "movdqu [{data} + 16], xmm1",
+            "movdqu xmm8, [{data} + 32]",
+            "pxor xmm2, xmm8",
+            "movdqu [{data} + 32], xmm2",
+            "movdqu xmm8, [{data} + 48]",
+            "pxor xmm3, xmm8",
+            "movdqu [{data} + 48], xmm3",
+            "movdqu xmm8, [{data} + 64]",
+            "pxor xmm4, xmm8",
+            "movdqu [{data} + 64], xmm4",
+            "movdqu xmm8, [{data} + 80]",
+            "pxor xmm5, xmm8",
+            "movdqu [{data} + 80], xmm5",
+            "movdqu xmm8, [{data} + 96]",
+            "pxor xmm6, xmm8",
+            "movdqu [{data} + 96], xmm6",
+            "movdqu xmm8, [{data} + 112]",
+            "pxor xmm7, xmm8",
+            "movdqu [{data} + 112], xmm7",
+            "add {data}, 128",
+            "dec {groups}",
+            "jnz 3b",
+            rk = in(reg) rk,
+            nr = in(reg) rounds - 1,
+            counter = in(reg) counter,
+            data = inout(reg) data => _,
+            groups = inout(reg) groups => _,
+            offs = in(reg) SSE_OFFSETS.0.as_ptr(),
+            reverse = in(reg) REVERSE.0.as_ptr(),
+            k = out(reg) _,
+            n = out(reg) _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+            out("xmm8") _, out("xmm9") _, out("xmm10") _,
+            options(nostack),
+        );
+    }
+}
