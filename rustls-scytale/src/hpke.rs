@@ -71,10 +71,17 @@ impl Kem for X25519 {
         public: &[u8],
         info: &[u8],
     ) -> Result<(Vec<u8>, Context<H, A>), Error> {
-        let public = public.try_into().map_err(|_| bad_length("public key"))?;
+        let mut public: [u8; 32] =
+            public.try_into().map_err(|_| bad_length("public key"))?;
+        // X25519 ignores the top bit of a public key (RFC 7748
+        // section 5), but the key's bytes also go into the KEM's
+        // context, where the recipient puts its own copy with the bit
+        // clear. Left set, both sides would agree on the Diffie-Hellman
+        // result and derive different secrets from it.
+        public[31] &= 0x7f;
         let mut rng = generator().map_err(|e| general("randomness", e))?;
         let (enc, context) =
-            hpke::x25519::PublicKey::new(scytale::Context::default(), public)
+            hpke::x25519::PublicKey::new(scytale::Context::default(), &public)
                 .sender(&mut rng, info)
                 .map_err(|e| general("encapsulation", e))?;
         Ok((enc.to_vec(), context))
@@ -449,6 +456,23 @@ mod tests {
             assert!(opener.open(b"", &[0; 15]).is_err());
         }
         assert_eq!(ALL_SUPPORTED_SUITES.len(), 12);
+    }
+
+    /// An X25519 public key with its top bit set is the same key, and
+    /// what is sealed to it opens.
+    #[test]
+    fn x25519_top_bit_is_ignored() {
+        for suite in &ALL_SUPPORTED_SUITES[..3] {
+            assert_eq!(suite.suite().kem, HpkeKem::DHKEM_X25519_HKDF_SHA256);
+            let (mut public, secret) = suite.generate_key_pair().unwrap();
+            assert_eq!(public.0[31] & 0x80, 0);
+            public.0[31] |= 0x80;
+            let (enc, sealed) =
+                suite.seal(b"info", b"aad", b"m", &public).unwrap();
+            let opened =
+                suite.open(&enc, b"info", b"aad", &sealed, &secret).unwrap();
+            assert_eq!(opened, b"m");
+        }
     }
 
     #[test]

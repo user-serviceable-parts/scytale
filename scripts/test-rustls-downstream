@@ -1,24 +1,32 @@
 #!/bin/sh
 # Runs rustls's own tests with rustls-scytale as the provider: the
-# API suite, twelve thousand lines of it; the HPKE test, against the
-# RFC 9180 vectors and against aws-lc-rs's HPKE in both directions;
-# and BoGo, BoringSSL's TLS test runner, which rustls gates its own
-# providers on and which is the check against an implementation
-# other than rustls, Encrypted Client Hello included. rustls's
-# tests are not in the published crate, so rustls is cloned at the
-# commit the release was cut from, into target/rustls-downstream,
-# refreshed each run.
+# API suite, twelve thousand lines of it; rustls's conformance tests
+# for providers, which are known answers for every part of one and
+# each part's output read by aws-lc-rs, HPKE included, in both
+# directions; and BoGo, BoringSSL's TLS test runner, which rustls
+# gates its own providers on and which is the check against an
+# implementation other than rustls, Encrypted Client Hello included.
+# rustls's tests are not in the published crate, so rustls is cloned
+# at the commit the release was cut from, into
+# target/rustls-downstream, refreshed each run.
 #
-# Both know two providers by name. The patch beside this script
-# teaches them a third: for the API suite, a provider_scytale!
-# macro and a module block that runs every test file under it, and,
-# where a test encodes what a provider offers, rustls-scytale's own
-# order (AES-256-GCM, ML-KEM-1024 and CNSA's signature schemes
-# first); for BoGo, a provider the shim can select
+# All three know one provider by name, aws-lc-rs. The patch beside
+# this script teaches them a second: for the API suite, a
+# provider_scytale! macro and a module block that runs every test
+# file under it, and, where a test encodes what a provider offers,
+# rustls-scytale's own order (AES-256-GCM, ML-KEM-1024 and CNSA's
+# signature schemes first); for the conformance tests, the tests
+# that name this provider; for BoGo, a provider the shim can select
 # and the list of tests it cannot pass and why. A patch that no
 # longer applies stops the run.
 #
-# BoGo needs Go, a C compiler and cpp: the shim links all three
+# BoGo's shim sends one key share, the first group's, by a selector
+# of its own, unless the runner names the groups: its tests of a
+# retry ask for P-384 and expect no share for it yet, which rustls's
+# selector sends after this provider's ML-KEM-1024; its tests of
+# which shares go out name the groups, and expect rustls's.
+#
+# BoGo needs Go, a C compiler and cpp: the shim links both
 # providers, though it runs only the one selected.
 #
 # The patch also gives rustls's benchmark tool a scytale provider,
@@ -29,14 +37,14 @@
 #   cargo run --release -p rustls-bench --no-default-features \
 #       --features scytale -- bulk
 #
-# and the same with --features ring or aws-lc-rs to compare.
+# and the same with --features aws-lc-rs to compare.
 #
 # Usage: scripts/test-rustls-downstream
 
 set -eu
 
-# rustls 0.24.0-dev.3.
-RUSTLS_COMMIT=2cd8d27ab9910da1c72a3e30ec2982c750da043a
+# rustls 0.24.0-dev.4.
+RUSTLS_COMMIT=8745f772473f5959cb97b003a5150e799fc1ec71
 
 cd "$(dirname "$0")/.."
 repo=$(pwd)

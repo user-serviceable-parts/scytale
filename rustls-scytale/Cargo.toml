@@ -24,7 +24,7 @@ std = ["rustls/std"]
 scytale = { path = "../scytale", version = "0.11.0" }
 # Pinned exactly while rustls 0.24 is a development release: each one
 # may change the provider traits.
-rustls = { version = "=0.24.0-dev.3", default-features = false }
+rustls = { version = "=0.24.0-dev.4", default-features = false }
 pki-types = { package = "rustls-pki-types", version = "1.15", features = [
     "alloc",
 ] }
@@ -33,8 +33,8 @@ zeroize = { version = "1", default-features = false }
 [dev-dependencies]
 # The certificate verifier the handshake tests need, from rustls's
 # own webpki feature.
-rustls = { version = "=0.24.0-dev.3", features = ["webpki"] }
+rustls = { version = "=0.24.0-dev.4", features = ["webpki"] }
 # The examples' TLS stream over a blocking socket.
-rustls-util = "=0.24.0-dev.3"
+rustls-util = "=0.24.0-dev.4"
 # The client example's root certificates.
 webpki-roots = "1"

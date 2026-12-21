@@ -596,9 +596,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.24.0-dev.3"
+version = "0.24.0-dev.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7378b5d914866a2f4314e852d1d54293aea3f5781f1191841821c63f7ef6af7"
+checksum = "b5e41a73567ecf5fdd2e731b9de03a3b0fafe6dd0890a210f044cb60b3e72fcb"
 dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
@@ -630,9 +630,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-util"
-version = "0.24.0-dev.3"
+version = "0.24.0-dev.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4532520efc9a88fc91751b2259569d5e4b1c80b276657bbb45103b1530fcb430"
+checksum = "9f53580fd4d0c7213322ad7624f238291c8914e01ca2fb552dcf4a672b735759"
 dependencies = [
  "rustls",
  "tracing",
@@ -640,9 +640,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.104.0-alpha.8"
+version = "0.104.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4f05eb03bb89c8b88908947d1add6fbe564e58db7b686dbda59691aaec0e450"
+checksum = "8180a98d9218fd7c5164f44184e58de0c77b1843e4393a6ffc537d1a08d49b7c"
 dependencies = [
  "rustls-pki-types",
  "untrusted",
