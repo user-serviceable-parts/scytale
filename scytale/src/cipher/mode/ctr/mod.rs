@@ -270,6 +270,38 @@ impl<C: BlockCipher> Engine<C> {
     }
 }
 
+/// Counter mode's loop without a cipher of its own, for a mode that
+/// holds the cipher and counts as GCM does: in the last four bytes,
+/// which wrap within themselves.
+pub(crate) struct Counters<C: BlockCipher>(Engine<C>);
+
+impl<C: BlockCipher> Clone for Counters<C> {
+    fn clone(&self) -> Self {
+        Counters(self.0.clone())
+    }
+}
+
+impl<C: BlockCipher> Counters<C> {
+    /// The best loop `ctx` allows that can read `cipher`'s schedule.
+    pub(crate) fn new(ctx: Context, cipher: &C) -> Self {
+        Counters(Engine::new(ctx).over(cipher))
+    }
+
+    /// Encrypts the counter blocks made from `counter` and XORs them
+    /// over `data`, a whole number of blocks, leaving `counter` on
+    /// the block after the last. Nothing carries out of the last
+    /// four bytes: every engine counts in those alone and lets them
+    /// wrap, and it is counter mode itself that puts the carry back.
+    pub(crate) fn wrapping(
+        &self,
+        cipher: &C,
+        counter: &mut C::Block,
+        data: &mut [u8],
+    ) {
+        self.0.blocks(cipher, counter, data);
+    }
+}
+
 /// The key is the cipher's own, so generic code can draw one
 /// without naming the cipher.
 impl<C: BlockCipher> KeyType for Ctr<C> {
@@ -533,6 +565,34 @@ pub(crate) mod tests {
 
     /// Enough to cover several bulk groups and a partial tail.
     const MAX: usize = 20 * 16 + 5;
+
+    /// The loop a mode borrows counts as GCM does under every kernel
+    /// the processor has: a run that reaches the end of the last four
+    /// bytes goes on from nothing in them, and nothing above them
+    /// moves.
+    #[test]
+    fn borrowed_counters_wrap_inside_the_last_four_bytes() {
+        let key = Key::from([0x3cu8; 16]);
+        let message: [u8; 9 * 16] = core::array::from_fn(|i| i as u8 ^ 0x5a);
+        for (_, needs) in KERNELS {
+            let Ok(ctx) = Context::try_new(*needs) else {
+                continue;
+            };
+            let cipher = Aes128::new(ctx, &key);
+            let counters = Counters::new(ctx, &cipher);
+            for first in [0xffff_fffdu32, 0xffff_ffff, 0xffff_fff0, 7] {
+                let mut start = [0x91u8; 16];
+                start[12..].copy_from_slice(&first.to_be_bytes());
+                let (mut want, mut got) = (message, message);
+                let (mut a, mut b) = (start, start);
+                counter_blocks(&cipher, &mut a, ByteOrder::Big, &mut want);
+                counters.wrapping(&cipher, &mut b, &mut got);
+                assert_eq!(got, want, "{needs:?} from {first:08x}");
+                assert_eq!(b, a, "{needs:?} from {first:08x}");
+                assert_eq!(b[..12], start[..12]);
+            }
+        }
+    }
 
     /// The profiles end in the one that needs nothing and each is
     /// reachable; a cipher whose schedule the instructions cannot
