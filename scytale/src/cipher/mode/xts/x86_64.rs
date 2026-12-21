@@ -83,6 +83,9 @@ pub(crate) struct Engine<C> {
     keys: Keys<C>,
     /// Whether the wider loop can run here as well.
     wide: bool,
+    /// Whether the processor has AVX, which every body here but the
+    /// ones in the older encoding is written in.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -93,6 +96,7 @@ impl<C> Clone for Engine<C> {
         Engine {
             keys: self.keys,
             wide: self.wide,
+            vex: self.vex,
         }
     }
 }
@@ -101,10 +105,10 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        if self.wide {
-            Kernel::Vaes
-        } else {
-            Kernel::Aesni
+        match (self.vex, self.wide) {
+            (false, _) => Kernel::Sse,
+            (true, true) => Kernel::Vaes,
+            (true, false) => Kernel::Aesni,
         }
     }
 
@@ -113,14 +117,16 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        let wide = match kernel {
-            Kernel::Vaes => true,
-            Kernel::Aesni => false,
+        let (vex, wide) = match kernel {
+            Kernel::Vaes => (true, true),
+            Kernel::Aesni => (true, false),
+            Kernel::Sse => (false, false),
             _ => return None,
         };
         Some(Engine {
             keys: keys_either_way::<C>()?,
             wide,
+            vex,
         })
     }
 
@@ -144,6 +150,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
         };
         let (rk, rounds) = (schedule.keys(), schedule.rounds());
         let bodies = if encrypt { &ENCRYPT } else { &DECRYPT };
+        let narrow = match (self.vex, encrypt) {
+            (true, _) => &bodies.narrow,
+            (false, true) => &SSE_ENCRYPT,
+            (false, false) => &SSE_DECRYPT,
+        };
 
         let mut value = t;
         let blocks = data.len() / BLOCK;
@@ -167,12 +178,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
             // and the blocks from `done` are exactly the ones this
             // body handles and lie within `data`.
             value = unsafe {
-                bodies.narrow[take - 1](
-                    rk,
-                    rounds,
-                    value,
-                    base.add(done * BLOCK),
-                )
+                narrow[take - 1](rk, rounds, value, base.add(done * BLOCK))
             };
             done += take;
         }
@@ -826,4 +832,237 @@ direction!(
     kept_decrypt7,
     kept_decrypt8,
     wide_decrypt
+);
+
+/// Defines one body in the encoding older than AVX; see `body!` for
+/// what it does and where its tweaks are kept.
+///
+/// An instruction there overwrites one of its operands and reads
+/// memory only where it is aligned, which the round keys and the
+/// data are not promised to be, so each comes through a register
+/// first. A tweak is put together from its two words by the unpack,
+/// the insert being newer than this encoding may assume. The last
+/// block's tweak has no register to be put together in, so it is
+/// combined a word at a time.
+macro_rules! sse_body {
+    // One block, whose tweak has a register to stay in and no chain
+    // to be the end of.
+    ($name:ident, $mid:literal, $last:literal) => {
+        /// # Safety
+        /// Requires AES-NI. `rk` must point at `rounds + 1` round
+        /// keys of the right direction and `data` at a block, whose
+        /// tweak `t` is.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            unsafe {
+                core::arch::asm!(
+                    "movdqu xmm0, [{data}]",
+                    "movq xmm9, {low}",
+                    "movq xmm8, {high}",
+                    "punpcklqdq xmm9, xmm8",
+                    "movdqu xmm8, [{rk}]",
+                    "pxor xmm0, xmm9",
+                    "pxor xmm0, xmm8",
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        legacy, "movdqu", "xmm8", $mid, $last, ["xmm0"]),
+                    "pxor xmm0, xmm9",
+                    "movdqu [{data}], xmm0",
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = in(reg) t as u64,
+                    high = in(reg) (t >> 64) as u64,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm8") _, out("xmm9") _,
+                    options(nostack),
+                );
+            }
+            super::alpha(t)
+        }
+    };
+    ($name:ident, $mid:literal, $last:literal,
+     [$(($r:literal, $off:literal, $t:literal)),+],
+     ($end:literal, $at:literal)) => {
+        /// # Safety
+        /// Requires AES-NI. `rk` must point at `rounds + 1` round
+        /// keys of the right direction and `data` at exactly the
+        /// blocks this body handles. `t` is the first one's tweak.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            t: u128,
+            data: *mut u8,
+        ) -> u128 {
+            let (mut low, mut high) = (t as u64, (t >> 64) as u64);
+            unsafe {
+                core::arch::asm!(
+                    $(concat!("movdqu ", $r, ", [{data} + ", $off, "]"),)*
+                    concat!("movdqu ", $end, ", [{data} + ", $at, "]"),
+                    $(concat!(
+                        "movq ", $t, ", {low}\n",
+                        "movq xmm8, {high}\n",
+                        "punpcklqdq ", $t, ", xmm8\n",
+                        "mov {carry}, {high}\n",
+                        "sar {carry}, 63\n",
+                        "and {carry}, 0x87\n",
+                        "add {low}, {low}\n",
+                        "adc {high}, {high}\n",
+                        "xor {low}, {carry}\n",
+                        "pxor ", $r, ", ", $t),)*
+                    "movq xmm8, {low}",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movq xmm8, {high}",
+                    "pslldq xmm8, 8",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movdqu xmm8, [{rk}]",
+                    $(concat!("pxor ", $r, ", xmm8"),)*
+                    concat!("pxor ", $end, ", xmm8"),
+                    crate::cipher::aes::x86_64::straight_rounds!(
+                        legacy, "movdqu", "xmm8", $mid, $last,
+                        [$($r,)* $end]),
+                    $(concat!("pxor ", $r, ", ", $t),)*
+                    "movq xmm8, {low}",
+                    concat!("pxor ", $end, ", xmm8"),
+                    "movq xmm8, {high}",
+                    "pslldq xmm8, 8",
+                    concat!("pxor ", $end, ", xmm8"),
+                    $(concat!("movdqu [{data} + ", $off, "], ", $r),)*
+                    concat!("movdqu [{data} + ", $at, "], ", $end),
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds,
+                    last = in(reg) rk.add(4 * rounds),
+                    low = inout(reg) low,
+                    high = inout(reg) high,
+                    carry = out(reg) _,
+                    data = in(reg) data,
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _,
+                    out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                    out("xmm6") _, out("xmm7") _, out("xmm8") _,
+                    out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _,
+                    out("xmm15") _,
+                    options(nostack),
+                );
+            }
+            // The words were left on the last block's tweak.
+            super::alpha(u128::from(high) << 64 | u128::from(low))
+        }
+    };
+}
+
+/// Defines the eight bodies in the older encoding, for one
+/// direction.
+macro_rules! sse_direction {
+    ($table:ident, $mid:literal, $last:literal,
+     $w1:ident, $w2:ident, $w3:ident, $w4:ident,
+     $w5:ident, $w6:ident, $w7:ident, $w8:ident) => {
+        sse_body!($w1, $mid, $last);
+        sse_body!($w2, $mid, $last, [("xmm0", "0", "xmm9")], ("xmm1", "16"));
+        sse_body!(
+            $w3,
+            $mid,
+            $last,
+            [("xmm0", "0", "xmm9"), ("xmm1", "16", "xmm10")],
+            ("xmm2", "32")
+        );
+        sse_body!(
+            $w4,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11")
+            ],
+            ("xmm3", "48")
+        );
+        sse_body!(
+            $w5,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12")
+            ],
+            ("xmm4", "64")
+        );
+        sse_body!(
+            $w6,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13")
+            ],
+            ("xmm5", "80")
+        );
+        sse_body!(
+            $w7,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14")
+            ],
+            ("xmm6", "96")
+        );
+        sse_body!(
+            $w8,
+            $mid,
+            $last,
+            [
+                ("xmm0", "0", "xmm9"),
+                ("xmm1", "16", "xmm10"),
+                ("xmm2", "32", "xmm11"),
+                ("xmm3", "48", "xmm12"),
+                ("xmm4", "64", "xmm13"),
+                ("xmm5", "80", "xmm14"),
+                ("xmm6", "96", "xmm15")
+            ],
+            ("xmm7", "112")
+        );
+
+        static $table: [Body; GROUP] = [$w1, $w2, $w3, $w4, $w5, $w6, $w7, $w8];
+    };
+}
+
+sse_direction!(
+    SSE_ENCRYPT,
+    "aesenc",
+    "aesenclast",
+    sse_encrypt1,
+    sse_encrypt2,
+    sse_encrypt3,
+    sse_encrypt4,
+    sse_encrypt5,
+    sse_encrypt6,
+    sse_encrypt7,
+    sse_encrypt8
+);
+
+sse_direction!(
+    SSE_DECRYPT,
+    "aesdec",
+    "aesdeclast",
+    sse_decrypt1,
+    sse_decrypt2,
+    sse_decrypt3,
+    sse_decrypt4,
+    sse_decrypt5,
+    sse_decrypt6,
+    sse_decrypt7,
+    sse_decrypt8
 );

@@ -53,6 +53,9 @@ pub(crate) struct Engine<C> {
     /// Whether the wider loop can run here as well. Decryption only:
     /// encryption has nothing to widen.
     wide: bool,
+    /// Whether the processor has AVX, which every loop here but the
+    /// two chains in the older encoding is written in.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -63,6 +66,7 @@ impl<C> Clone for Engine<C> {
         Engine {
             keys: self.keys,
             wide: self.wide,
+            vex: self.vex,
         }
     }
 }
@@ -71,10 +75,10 @@ impl<C: BlockCipher> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        if self.wide {
-            Kernel::Vaes
-        } else {
-            Kernel::Aesni
+        match (self.vex, self.wide) {
+            (false, _) => Kernel::Sse,
+            (true, true) => Kernel::Vaes,
+            (true, false) => Kernel::Aesni,
         }
     }
 
@@ -83,14 +87,16 @@ impl<C: BlockCipher> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        let wide = match kernel {
-            Kernel::Vaes => true,
-            Kernel::Aesni => false,
+        let (vex, wide) = match kernel {
+            Kernel::Vaes => (true, true),
+            Kernel::Aesni => (true, false),
+            Kernel::Sse => (false, false),
             _ => return None,
         };
         Some(Engine {
             keys: keys_either_way::<C>()?,
             wide,
+            vex,
         })
     }
 
@@ -114,11 +120,16 @@ impl<C: BlockCipher> Engine<C> {
         if data.is_empty() {
             return;
         }
+        let chain_fn = if self.vex {
+            encrypt_chain
+        } else {
+            encrypt_chain_sse
+        };
         // SAFETY: the instructions were confirmed when the mode was
         // built, the schedule holds `rounds + 1` round keys, and
         // `data` is a whole number of blocks, at least one.
         unsafe {
-            encrypt_chain(
+            chain_fn(
                 schedule.keys(),
                 schedule.rounds(),
                 chain.as_mut_ptr(),
@@ -143,11 +154,12 @@ impl<C: BlockCipher> Engine<C> {
             return false;
         };
         if data.len() >= BLOCK {
+            let chain_fn = if self.vex { mac_chain } else { mac_chain_sse };
             // SAFETY: the instructions were confirmed when the mode
             // was built, the schedule holds `rounds + 1` round keys,
             // and `data` is a whole number of blocks, at least one.
             unsafe {
-                mac_chain(
+                chain_fn(
                     schedule.keys(),
                     schedule.rounds(),
                     chain.as_mut_ptr(),
@@ -177,6 +189,11 @@ impl<C: BlockCipher> Engine<C> {
             unreachable!("the cipher changed under the mode");
         };
         let (rk, rounds) = (schedule.keys(), schedule.rounds());
+        if !self.vex {
+            // SAFETY: as in `encrypt`, under the decryption keys.
+            unsafe { decrypt_sse(rk, rounds, chain, data) };
+            return;
+        }
 
         // The widest loop this processor has, then the narrower one
         // for what a group of that width could not cover, then the
@@ -302,6 +319,193 @@ unsafe fn mac_chain(
             out("xmm4") _,
             options(nostack),
         );
+    }
+}
+
+/// [`mac_chain`] in the encoding older than AVX. An instruction there
+/// overwrites one of its operands and reads memory only where it is
+/// aligned, which the round keys and the data are not promised to
+/// be, so each comes through a register first. None of that is on
+/// the chain's path.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys,
+/// `chain` at a block, and `data` at `blocks` blocks, with
+/// `blocks >= 1`.
+unsafe fn mac_chain_sse(
+    rk: *const u32,
+    rounds: usize,
+    chain: *mut u8,
+    data: *const u8,
+    blocks: usize,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm2, [{rk}]",
+            "movdqu xmm5, [{last}]",
+            "movdqa xmm4, xmm5",
+            "pxor xmm4, xmm2",
+            "movdqu xmm0, [{chain}]",
+            "movdqu xmm3, [{data}]",
+            "pxor xmm0, xmm2",
+            "pxor xmm0, xmm3",
+            "dec {blocks}",
+            "jz 4f",
+            "3:",
+            "add {data}, 16",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "2:",
+            "movdqu xmm1, [{k}]",
+            "aesenc xmm0, xmm1",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 2b",
+            "movdqu xmm3, [{data}]",
+            "pxor xmm3, xmm4",
+            "aesenclast xmm0, xmm3",
+            "dec {blocks}",
+            "jnz 3b",
+            "4:",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "5:",
+            "movdqu xmm1, [{k}]",
+            "aesenc xmm0, xmm1",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 5b",
+            "aesenclast xmm0, xmm5",
+            "movdqu [{chain}], xmm0",
+            rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
+            nr = in(reg) rounds - 1,
+            chain = in(reg) chain,
+            data = inout(reg) data => _,
+            blocks = inout(reg) blocks => _,
+            k = out(reg) _,
+            n = out(reg) _,
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm3") _,
+            out("xmm4") _,
+            out("xmm5") _,
+            options(nostack),
+        );
+    }
+}
+
+/// [`encrypt_chain`] in the encoding older than AVX; see
+/// [`mac_chain_sse`].
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys,
+/// `chain` at a block, and `data` at `blocks` blocks, with
+/// `blocks >= 1`.
+unsafe fn encrypt_chain_sse(
+    rk: *const u32,
+    rounds: usize,
+    chain: *mut u8,
+    data: *mut u8,
+    blocks: usize,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm2, [{rk}]",
+            "movdqu xmm4, [{last}]",
+            "movdqu xmm0, [{chain}]",
+            "movdqu xmm3, [{data}]",
+            "pxor xmm0, xmm2",
+            "pxor xmm0, xmm3",
+            "dec {blocks}",
+            "jz 4f",
+            "3:",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "2:",
+            "movdqu xmm1, [{k}]",
+            "aesenc xmm0, xmm1",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 2b",
+            // The next block with the first round key, and that with
+            // the last round key on top, which is what the last
+            // round takes. The ciphertext of this block is what
+            // comes out less the first of those, and is stored aside.
+            "movdqu xmm5, [{data} + 16]",
+            "pxor xmm5, xmm2",
+            "movdqa xmm3, xmm5",
+            "pxor xmm3, xmm4",
+            "aesenclast xmm0, xmm3",
+            "pxor xmm5, xmm0",
+            "movdqu [{data}], xmm5",
+            "add {data}, 16",
+            "dec {blocks}",
+            "jnz 3b",
+            "4:",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "5:",
+            "movdqu xmm1, [{k}]",
+            "aesenc xmm0, xmm1",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 5b",
+            "aesenclast xmm0, xmm4",
+            "movdqu [{data}], xmm0",
+            "movdqu [{chain}], xmm0",
+            rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
+            nr = in(reg) rounds - 1,
+            chain = in(reg) chain,
+            data = inout(reg) data => _,
+            blocks = inout(reg) blocks => _,
+            k = out(reg) _,
+            n = out(reg) _,
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm3") _,
+            out("xmm4") _,
+            out("xmm5") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Decryption without AVX: the cipher's own bulk loop in the older
+/// encoding over a run of blocks, and the block before each combined
+/// in afterwards. Nothing chains through the cipher this way round,
+/// so there is no loop of this file's to gain by.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` decryption round
+/// keys, and `data` must be a whole number of blocks.
+unsafe fn decrypt_sse(
+    rk: *const u32,
+    rounds: usize,
+    chain: &mut [u8; BLOCK],
+    data: &mut [u8],
+) {
+    let mut seen = [0u8; SPAN];
+    for run in data.chunks_mut(SPAN) {
+        let seen = &mut seen[..run.len()];
+        seen.copy_from_slice(run);
+        // SAFETY: the caller's, and a run is whole blocks.
+        unsafe {
+            crate::cipher::aes::x86_64::aesni::decrypt_under(rk, rounds, run)
+        };
+        // A block at a time, each as one number: the first takes the
+        // chain, and each one after it the ciphertext before its own.
+        let (blocks, _) = run.as_chunks_mut::<BLOCK>();
+        let (before, _) = seen.as_chunks::<BLOCK>();
+        for (block, next) in blocks.iter_mut().zip(before) {
+            let plain =
+                u128::from_ne_bytes(*block) ^ u128::from_ne_bytes(*chain);
+            *block = plain.to_ne_bytes();
+            *chain = *next;
+        }
     }
 }
 

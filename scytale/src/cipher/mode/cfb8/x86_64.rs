@@ -34,6 +34,8 @@ const BLOCK: usize = 16;
 /// The encryption loop, and how to reach the key it runs under.
 pub(crate) struct Engine<C> {
     keys: Keys<C>,
+    /// Whether the processor has AVX, and so which encoding runs.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -41,7 +43,10 @@ pub(crate) struct Engine<C> {
 /// whatever `C` is.
 impl<C> Clone for Engine<C> {
     fn clone(&self) -> Self {
-        Engine { keys: self.keys }
+        Engine {
+            keys: self.keys,
+            vex: self.vex,
+        }
     }
 }
 
@@ -49,7 +54,7 @@ impl<C: BlockCipher> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        Kernel::Aesni
+        if self.vex { Kernel::Aesni } else { Kernel::Sse }
     }
 
     /// The engine `kernel` names, or `None` where it is not this
@@ -57,10 +62,15 @@ impl<C: BlockCipher> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        match kernel {
-            Kernel::Aesni => Some(Engine { keys: keys::<C>()? }),
-            _ => None,
-        }
+        let vex = match kernel {
+            Kernel::Aesni => true,
+            Kernel::Sse => false,
+            _ => return None,
+        };
+        Some(Engine {
+            keys: keys::<C>()?,
+            vex,
+        })
     }
 
     /// Encrypts `data` in place, feeding back through `register` and
@@ -85,6 +95,7 @@ impl<C: BlockCipher> Engine<C> {
         // SAFETY: the instructions were confirmed when the mode was
         // built, the schedule holds `rounds + 1` round keys, and
         // `data` is at least one byte.
+        let chain = if self.vex { chain } else { chain_sse };
         unsafe {
             chain(
                 schedule.keys(),
@@ -162,6 +173,75 @@ unsafe fn chain(
             out("xmm4") _,
             out("xmm5") _,
             out("xmm6") _,
+            options(nostack),
+        );
+    }
+}
+
+/// [`chain`] in the encoding older than AVX. An instruction there
+/// overwrites one of its operands and reads memory only where it is
+/// aligned, which the round keys are not promised to be, so each
+/// comes through a register first, off the chain's path. The
+/// ciphertext byte leaves through a general register, the store of
+/// one byte from a vector register being newer than this encoding
+/// may assume.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys,
+/// `register` at a block, and `data` at `len` bytes, with
+/// `len >= 1`.
+unsafe fn chain_sse(
+    rk: *const u32,
+    rounds: usize,
+    register: *mut u8,
+    data: *mut u8,
+    len: usize,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm2, [{rk}]",
+            "movdqu xmm4, [{last}]",
+            "movdqu xmm1, [{register}]",
+            "movdqa xmm0, xmm1",
+            "pxor xmm0, xmm2",
+            "3:",
+            "psrldq xmm1, 1",
+            "movdqa xmm5, xmm1",
+            "pxor xmm5, xmm2",
+            "lea {k}, [{rk} + 16]",
+            "2:",
+            "movdqu xmm8, [{k}]",
+            "aesenc xmm0, xmm8",
+            "add {k}, 16",
+            "cmp {k}, {last}",
+            "jne 2b",
+            "movzx {t:e}, byte ptr [{data}]",
+            "movd xmm6, {t:e}",
+            "pxor xmm6, xmm4",
+            "aesenclast xmm0, xmm6",
+            "movd {t:e}, xmm0",
+            "mov byte ptr [{data}], {t:l}",
+            "pslldq xmm0, 15",
+            "por xmm1, xmm0",
+            "pxor xmm0, xmm5",
+            "inc {data}",
+            "dec {len}",
+            "jnz 3b",
+            "movdqu [{register}], xmm1",
+            rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
+            register = in(reg) register,
+            data = inout(reg) data => _,
+            len = inout(reg) len => _,
+            k = out(reg) _,
+            t = out(reg) _,
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm4") _,
+            out("xmm5") _,
+            out("xmm6") _,
+            out("xmm8") _,
             options(nostack),
         );
     }

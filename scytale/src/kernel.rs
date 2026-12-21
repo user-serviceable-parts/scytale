@@ -35,6 +35,12 @@ pub(crate) enum Kernel {
     /// VAES, two blocks to a register, with VPCLMULQDQ likewise.
     #[cfg(target_arch = "x86_64")]
     Vaes,
+    /// AES-NI in the encoding older than AVX, for a processor with
+    /// the one and not the other. A chain kept in memory between the
+    /// cipher's calls costs most of a block again, and a counter or
+    /// a tweak made apart from the cipher's bulk call a second pass.
+    #[cfg(target_arch = "x86_64")]
+    Sse,
     /// The ARMv8 cryptographic extension.
     #[cfg(target_arch = "aarch64")]
     Armv8,
@@ -52,13 +58,16 @@ crate::features::kernels! {
 
     /// CBC's kernels, best first. The AES-NI loops are VEX-encoded,
     /// so they need AVX beside the cipher's own AES and SSSE3; VAES
-    /// adds AVX2 for its 256-bit registers.
+    /// adds AVX2 for its 256-bit registers. Without AVX the chains
+    /// are written in the older encoding.
     pub(crate) const CBC for cbc
         tested by crate::cipher::mode::cbc::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         #[cfg(target_arch = "riscv64")]
@@ -67,54 +76,67 @@ crate::features::kernels! {
     ];
 
     /// CFB128's kernels, best first. The x86-64 loops are
-    /// VEX-encoded, as CBC's are.
+    /// VEX-encoded, as CBC's are, with the chain in the older
+    /// encoding likewise.
     pub(crate) const CFB128 for cfb128
         tested by crate::cipher::mode::cfb128::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         Portable => (),
     ];
 
-    /// CFB8's kernel, which is its encryption: decryption does not
+    /// CFB8's kernels, which are its encryption: decryption does not
     /// chain and goes through the cipher's own. The loop is
-    /// VEX-encoded, as CBC's are; only x86-64 has it so far.
+    /// VEX-encoded, as CBC's are, and written again in the older
+    /// encoding; only x86-64 has it so far.
     pub(crate) const CFB8 for cfb8
         tested by crate::cipher::mode::cfb8::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         Portable => (),
     ];
 
-    /// CFB1's kernel, likewise.
+    /// CFB1's kernels, likewise.
     pub(crate) const CFB1 for cfb1
         tested by crate::cipher::mode::cfb1::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         Portable => (),
     ];
 
-    /// OFB's kernel. The x86-64 loop is VEX-encoded, as CBC's are.
-    /// It chains, so there is no wider form.
+    /// OFB's kernels. The x86-64 loop is VEX-encoded, as CBC's are,
+    /// and written again in the older encoding. It chains, so there
+    /// is no wider form.
     pub(crate) const OFB for ofb
         tested by crate::cipher::mode::ofb::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         Portable => (),
     ];
 
-    /// The kernel of the wrapping function KW and KWP share. The
-    /// x86-64 loop is VEX-encoded, as CBC's are. It chains, so there
-    /// is no wider form.
+    /// The kernels of the wrapping function KW and KWP share. The
+    /// x86-64 loop is VEX-encoded, as CBC's are, and written again
+    /// in the older encoding. It chains, so there is no wider form.
     pub(crate) const KW for kw
         tested by crate::cipher::mode::kw::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         Portable => (),
@@ -128,6 +150,8 @@ crate::features::kernels! {
         Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         #[cfg(target_arch = "riscv64")]
@@ -164,6 +188,8 @@ crate::features::kernels! {
         ),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "x86_64")]
+        Sse => (x86_64: Aes, Ssse3),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
         #[cfg(target_arch = "riscv64")]

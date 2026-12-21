@@ -38,6 +38,8 @@ const PASSES: usize = 6;
 /// The wrapping loop, and how to reach the keys it runs under.
 pub(crate) struct Engine<C> {
     keys: Keys<C>,
+    /// Whether the processor has AVX, and so which encoding runs.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -45,7 +47,10 @@ pub(crate) struct Engine<C> {
 /// whatever `C` is.
 impl<C> Clone for Engine<C> {
     fn clone(&self) -> Self {
-        Engine { keys: self.keys }
+        Engine {
+            keys: self.keys,
+            vex: self.vex,
+        }
     }
 }
 
@@ -71,7 +76,7 @@ impl<C: BlockCipher> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        Kernel::Aesni
+        if self.vex { Kernel::Aesni } else { Kernel::Sse }
     }
 
     /// The engine `kernel` names, or `None` where it is not this
@@ -79,12 +84,15 @@ impl<C: BlockCipher> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        match kernel {
-            Kernel::Aesni => Some(Engine {
-                keys: keys_either_way::<C>()?,
-            }),
-            _ => None,
-        }
+        let vex = match kernel {
+            Kernel::Aesni => true,
+            Kernel::Sse => false,
+            _ => return None,
+        };
+        Some(Engine {
+            keys: keys_either_way::<C>()?,
+            vex,
+        })
     }
 
     /// The wrapping function over the semiblocks in `body`, carrying
@@ -170,13 +178,13 @@ impl<C: BlockCipher> Engine<C> {
         // walk stays on the semiblocks of one slice: it starts on
         // one, and restarts on one whenever a stride takes it to the
         // limit, which is one stride past the end it is heading for.
-        unsafe {
-            if backwards {
-                inverse(schedule.keys(), schedule.rounds(), a, walk);
-            } else {
-                forwards(schedule.keys(), schedule.rounds(), a, walk);
-            }
-        }
+        let steps = match (self.vex, backwards) {
+            (true, true) => inverse,
+            (true, false) => forwards,
+            (false, true) => inverse_sse,
+            (false, false) => forwards_sse,
+        };
+        unsafe { steps(schedule.keys(), schedule.rounds(), a, walk) }
     }
 }
 
@@ -279,3 +287,93 @@ macro_rules! steps {
 
 steps!(forwards, "vaesenc", "vaesenclast");
 steps!(inverse, "vaesdec", "vaesdeclast");
+
+/// [`steps`] in the encoding older than AVX. An instruction there
+/// overwrites one of its operands and reads memory only where it is
+/// aligned, which the round keys are not promised to be, so each
+/// comes through a register first, off the chain's path. The
+/// semiblock is joined to the check value by the same instruction.
+macro_rules! steps_sse {
+    ($name:ident, $round:literal, $last:literal) => {
+        /// One direction of the cipher; see [`steps_sse`].
+        ///
+        /// # Safety
+        /// Requires AES-NI; `rk` must point at `rounds + 1` round
+        /// keys for this direction, and `walk` must stay on
+        /// semiblocks that may be read and written, with at least
+        /// one step.
+        unsafe fn $name(
+            rk: *const u32,
+            rounds: usize,
+            a: &mut [u8; SEMIBLOCK],
+            walk: &Walk,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    "movdqu xmm2, [{rk}]",
+                    "movdqu xmm4, [{last}]",
+                    "pxor xmm4, xmm2",
+                    "movdqa xmm5, xmm2",
+                    "psrldq xmm5, 8",
+                    "movq xmm0, qword ptr [{a}]",
+                    "movq xmm3, qword ptr [{p}]",
+                    "punpcklqdq xmm0, xmm3",
+                    "pxor xmm0, xmm2",
+                    "3:",
+                    "lea {k}, [{rk} + 16]",
+                    "mov {n}, {nr}",
+                    "2:",
+                    "movdqu xmm1, [{k}]",
+                    concat!($round, " xmm0, xmm1"),
+                    "add {k}, 16",
+                    "dec {n}",
+                    "jnz 2b",
+                    "mov {t}, {count}",
+                    "bswap {t}",
+                    "movq xmm6, {t}",
+                    "pxor xmm6, xmm4",
+                    concat!($last, " xmm0, xmm6"),
+                    "movdqa xmm3, xmm0",
+                    "pxor xmm3, xmm2",
+                    "movhps qword ptr [{p}], xmm3",
+                    "add {p}, {stride}",
+                    "cmp {p}, {limit}",
+                    "cmove {p}, {restart}",
+                    "movq xmm3, qword ptr [{p}]",
+                    "pxor xmm3, xmm5",
+                    "punpcklqdq xmm0, xmm3",
+                    "add {count}, {delta}",
+                    "dec {steps}",
+                    "jnz 3b",
+                    "pxor xmm0, xmm2",
+                    "movq qword ptr [{a}], xmm0",
+                    rk = in(reg) rk,
+                    last = in(reg) rk.add(4 * rounds),
+                    nr = in(reg) rounds - 1,
+                    a = in(reg) a.as_mut_ptr(),
+                    p = inout(reg) walk.first => _,
+                    stride = in(reg) walk.stride,
+                    limit = in(reg) walk.limit,
+                    restart = in(reg) walk.restart,
+                    count = inout(reg) walk.count => _,
+                    delta = in(reg) walk.delta,
+                    steps = inout(reg) walk.steps => _,
+                    k = out(reg) _,
+                    n = out(reg) _,
+                    t = out(reg) _,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    out("xmm2") _,
+                    out("xmm3") _,
+                    out("xmm4") _,
+                    out("xmm5") _,
+                    out("xmm6") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+steps_sse!(forwards_sse, "aesenc", "aesenclast");
+steps_sse!(inverse_sse, "aesdec", "aesdeclast");

@@ -55,6 +55,9 @@ pub(crate) struct Engine<C> {
     /// Whether the wider loop can run here as well. Decryption only:
     /// encryption has nothing to widen.
     wide: bool,
+    /// Whether the processor has AVX, which every loop here but the
+    /// chain in the older encoding is written in.
+    vex: bool,
 }
 
 /// By hand rather than derived: nothing here is a cipher, only a
@@ -65,6 +68,7 @@ impl<C> Clone for Engine<C> {
         Engine {
             keys: self.keys,
             wide: self.wide,
+            vex: self.vex,
         }
     }
 }
@@ -73,10 +77,10 @@ impl<C: BlockCipher> Engine<C> {
     /// Which kernel this engine runs.
     #[cfg(test)]
     pub(crate) fn kernel(&self) -> Kernel {
-        if self.wide {
-            Kernel::Vaes
-        } else {
-            Kernel::Aesni
+        match (self.vex, self.wide) {
+            (false, _) => Kernel::Sse,
+            (true, true) => Kernel::Vaes,
+            (true, false) => Kernel::Aesni,
         }
     }
 
@@ -85,14 +89,16 @@ impl<C: BlockCipher> Engine<C> {
     /// processor has the instructions is settled by whoever chose the
     /// kernel, from its row in the mode's list.
     pub(crate) fn of(kernel: Kernel) -> Option<Self> {
-        let wide = match kernel {
-            Kernel::Vaes => true,
-            Kernel::Aesni => false,
+        let (vex, wide) = match kernel {
+            Kernel::Vaes => (true, true),
+            Kernel::Aesni => (true, false),
+            Kernel::Sse => (false, false),
             _ => return None,
         };
         Some(Engine {
             keys: keys::<C>()?,
             wide,
+            vex,
         })
     }
 
@@ -116,11 +122,16 @@ impl<C: BlockCipher> Engine<C> {
         if data.is_empty() {
             return;
         }
+        let chain = if self.vex {
+            encrypt_chain
+        } else {
+            encrypt_chain_sse
+        };
         // SAFETY: the instructions were confirmed when the mode was
         // built, the schedule holds `rounds + 1` round keys, and
         // `data` is a whole number of blocks, at least one.
         unsafe {
-            encrypt_chain(
+            chain(
                 schedule.keys(),
                 schedule.rounds(),
                 register.as_mut_ptr(),
@@ -145,6 +156,11 @@ impl<C: BlockCipher> Engine<C> {
             unreachable!("the cipher changed under the mode");
         };
         let (rk, rounds) = (schedule.keys(), schedule.rounds());
+        if !self.vex {
+            // SAFETY: as in `encrypt`.
+            unsafe { decrypt_sse(rk, rounds, register, data) };
+            return;
+        }
 
         // The widest loop this processor has, then the narrower one
         // for what a group of that width could not cover, then the
@@ -541,3 +557,98 @@ tail!(
 /// The bodies by block count, so a tail of `n` blocks is one pass.
 static TAILS: [unsafe fn(*const u32, usize, *mut u8, *mut u8); 7] =
     [tail1, tail2, tail3, tail4, tail5, tail6, tail7];
+
+/// [`encrypt_chain`] in the encoding older than AVX. An instruction
+/// there overwrites one of its operands and reads memory only where
+/// it is aligned, which the round keys and the data are not promised
+/// to be, so each comes through a register first. None of that is on
+/// the chain's path.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys,
+/// `register` at a block, and `data` at `blocks` blocks, with
+/// `blocks >= 1`.
+unsafe fn encrypt_chain_sse(
+    rk: *const u32,
+    rounds: usize,
+    register: *mut u8,
+    data: *mut u8,
+    blocks: usize,
+) {
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm2, [{rk}]",
+            "movdqu xmm4, [{last}]",
+            "pxor xmm4, xmm2",
+            "movdqu xmm0, [{register}]",
+            "pxor xmm0, xmm2",
+            "3:",
+            "lea {k}, [{rk} + 16]",
+            "mov {n}, {nr}",
+            "2:",
+            "movdqu xmm1, [{k}]",
+            "aesenc xmm0, xmm1",
+            "add {k}, 16",
+            "dec {n}",
+            "jnz 2b",
+            "movdqu xmm3, [{data}]",
+            "pxor xmm3, xmm4",
+            "aesenclast xmm0, xmm3",
+            "movdqa xmm5, xmm0",
+            "pxor xmm5, xmm2",
+            "movdqu [{data}], xmm5",
+            "add {data}, 16",
+            "dec {blocks}",
+            "jnz 3b",
+            "movdqu [{register}], xmm5",
+            rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
+            nr = in(reg) rounds - 1,
+            register = in(reg) register,
+            data = inout(reg) data => _,
+            blocks = inout(reg) blocks => _,
+            k = out(reg) _,
+            n = out(reg) _,
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
+            out("xmm3") _,
+            out("xmm4") _,
+            out("xmm5") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Decryption without AVX: the keystream of a run of blocks is the
+/// block before each put through the cipher, which is the cipher's
+/// own bulk loop in the older encoding. Nothing chains through the
+/// cipher this way round, so there is no loop of this file's to
+/// gain by.
+///
+/// # Safety
+/// Requires AES-NI; `rk` must point at `rounds + 1` round keys, and
+/// `data` must be a whole number of blocks.
+unsafe fn decrypt_sse(
+    rk: *const u32,
+    rounds: usize,
+    register: &mut [u8; BLOCK],
+    data: &mut [u8],
+) {
+    let mut keystream = [0u8; WIDE_SPAN];
+    for run in data.chunks_mut(WIDE_SPAN) {
+        let keystream = &mut keystream[..run.len()];
+        keystream[..BLOCK].copy_from_slice(register);
+        keystream[BLOCK..].copy_from_slice(&run[..run.len() - BLOCK]);
+        register.copy_from_slice(&run[run.len() - BLOCK..]);
+        // SAFETY: the caller's, and a run is whole blocks.
+        unsafe {
+            crate::cipher::aes::x86_64::aesni::encrypt_under(
+                rk, rounds, keystream,
+            )
+        };
+        for (byte, key) in run.iter_mut().zip(&*keystream) {
+            *byte ^= key;
+        }
+    }
+}
