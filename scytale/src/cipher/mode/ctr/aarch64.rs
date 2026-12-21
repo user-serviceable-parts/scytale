@@ -368,10 +368,10 @@ counter_body!(counter7, ["v0", "v1", "v2", "v3", "v4", "v5", "v6"]);
 
 /// A counter body: the round keys, the round count, the counter block
 /// and the data.
-type CounterBody = unsafe fn(*const u32, usize, *const u8, *mut u8);
+pub(crate) type CounterBody = unsafe fn(*const u32, usize, *const u8, *mut u8);
 
 /// The bodies by block count, so that a tail of `n` blocks is one
 /// call.
-static TAILS: [CounterBody; 7] = [
+pub(crate) static TAILS: [CounterBody; 7] = [
     counter1, counter2, counter3, counter4, counter5, counter6, counter7,
 ];

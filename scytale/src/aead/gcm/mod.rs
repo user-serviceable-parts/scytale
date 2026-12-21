@@ -521,7 +521,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Gcm<C> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl<C: BlockCipher<Block = [u8; BLOCK]>> Gcm<C> {
     /// A whole message through the engine's own path for one, where
     /// it has one: the counter over `data`, and the tag, to hand out
@@ -581,7 +581,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Aead for Gcm<C> {
         data: &mut [u8],
         tag: &mut Self::Tag,
     ) -> Result<(), Error> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some(made) = self.whole(nonce, aad, data, Direction::Encrypt)? {
             *tag = made;
             return Ok(());
@@ -610,7 +610,7 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Aead for Gcm<C> {
         data: &mut [u8],
         tag: &Self::Tag,
     ) -> Result<(), Error> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some(made) = self.whole(nonce, aad, data, Direction::Decrypt)? {
             if constant_time::equal(&made, tag) {
                 return Ok(());
@@ -691,7 +691,7 @@ fn start<C: BlockCipher<Block = [u8; BLOCK]>>(
     // compiler may assemble the block a byte at a time, and a block
     // stored in pieces and then loaded whole stalls until the pieces
     // reach the cache, a third of a short message's cost.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if let (Engine::Native(engine), Ok(nonce)) =
         (&gcm.engine, <&[u8; SHORT_NONCE]>::try_from(nonce))
         && engine.start(&gcm.cipher, nonce, mask, counter)
