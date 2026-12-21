@@ -61,6 +61,8 @@ crate::features::kernels! {
         Aesni => (x86_64: Aes, Ssse3, Avx),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
+        #[cfg(target_arch = "riscv64")]
+        Zvkned => (riscv64: V, Zvkned),
         Portable => (),
     ];
 
@@ -158,6 +160,8 @@ crate::features::kernels! {
         Aesni => (x86_64: Aes, Ssse3, Avx),
         #[cfg(target_arch = "aarch64")]
         Armv8 => (aarch64: Aes),
+        #[cfg(target_arch = "riscv64")]
+        Zvkned => (riscv64: V, Zvkned),
         Portable => (),
     ];
 }

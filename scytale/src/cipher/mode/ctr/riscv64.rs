@@ -153,7 +153,7 @@ macro_rules! counter_body {
     ($name:ident, $first:literal, [$($mid:literal),*], $last:literal) => {
         /// # Safety
         /// Requires the vector extension, Zvkned and a byte reverse
-        /// with VLEN >= 128; `rk` must point at 15 round keys and
+        /// with VLEN >= 128; `rk` must point at this key size's round keys and
         /// `data` at `blocks` writable blocks, `blocks >= 1`.
         unsafe fn $name(
             rk: *const u32,
@@ -169,35 +169,13 @@ macro_rules! counter_body {
                     ".option push",
                     ".option arch, +v, +zvkned, +zvkb",
                     "vsetivli zero, 4, e32, m1, ta, ma",
-                    "vle32.v v16, ({rk})",
+                    // The keys this key size has, and no others.
+                    concat!("vle32.v ", $first, ", ({rk})"),
+                    $(concat!(
+                        "addi {rk}, {rk}, 16\n",
+                        "vle32.v ", $mid, ", ({rk})"),)*
                     "addi {rk}, {rk}, 16",
-                    "vle32.v v17, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v18, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v19, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v20, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v21, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v22, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v23, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v24, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v25, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v26, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v27, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v28, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v29, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v30, ({rk})",
+                    concat!("vle32.v ", $last, ", ({rk})"),
                     // The counters, and the step from one pass to the
                     // next, built once. Element `i` is word `i & 3` of
                     // block `i >> 2`, and word 3 is the counter.

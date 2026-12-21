@@ -73,6 +73,8 @@ use core::fmt;
 use crate::cipher::BLOCK;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -81,6 +83,8 @@ mod x86_64;
 // below needs no conditionals beyond whether there is one at all.
 #[cfg(target_arch = "aarch64")]
 use self::aarch64 as native;
+#[cfg(target_arch = "riscv64")]
+use self::riscv64 as native;
 #[cfg(target_arch = "x86_64")]
 use self::x86_64 as native;
 
@@ -102,7 +106,11 @@ pub struct Xts<C: BlockCipher<Block = [u8; BLOCK]>> {
     /// What does the bulk work, settled when the mode is built. Read
     /// only where there is a loop written out to reach.
     #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )),
         allow(dead_code)
     )]
     engine: Engine<C>,
@@ -124,15 +132,27 @@ const PROFILES: [Features; KERNELS.len()] = features::profiles_of(KERNELS);
 /// and the list then has the portable row alone anyway, so `C` goes
 /// unread there.
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    )),
     allow(clippy::extra_unused_type_parameters)
 )]
 fn readable<C: BlockCipher<Block = [u8; BLOCK]>>() -> bool {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    ))]
     {
         native::keys_either_way::<C>().is_some()
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    )))]
     {
         true
     }
@@ -151,7 +171,11 @@ fn profiles<C: BlockCipher<Block = [u8; BLOCK]>>() -> &'static [Features] {
 
 /// What does the bulk work, settled when the mode is built.
 enum Engine<C: BlockCipher<Block = [u8; BLOCK]>> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    ))]
     Native(native::Engine<C>),
     /// What the other arm is written for. On an architecture with no
     /// such arm nothing here names `C`, and the parameter would
@@ -164,7 +188,11 @@ enum Engine<C: BlockCipher<Block = [u8; BLOCK]>> {
 impl<C: BlockCipher<Block = [u8; BLOCK]>> Clone for Engine<C> {
     fn clone(&self) -> Self {
         match self {
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "x86_64"
+            ))]
             Engine::Native(engine) => Engine::Native(engine.clone()),
             Engine::Generic(_) => Engine::Generic(core::marker::PhantomData),
         }
@@ -190,9 +218,17 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
             Kernel::Portable => {
                 Some(Engine::Generic(core::marker::PhantomData))
             }
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "x86_64"
+            ))]
             hardware => native::Engine::of(hardware).map(Engine::Native),
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "x86_64"
+            )))]
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -204,12 +240,20 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     /// can be on code whose schedule these loops cannot load, and the
     /// engine must then not be the one that tries.
     #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )),
         allow(unused_variables)
     )]
     fn over(self, cipher: &C) -> Self {
         match self {
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "x86_64"
+            ))]
             Engine::Native(_)
                 if !native::keys_either_way::<C>().is_some_and(|keys| {
                     keys(cipher, false).is_some()
@@ -226,7 +270,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Engine<C> {
     #[cfg(test)]
     fn kernel(&self) -> Kernel {
         match self {
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "x86_64"
+            ))]
             Engine::Native(engine) => engine.kernel(),
             Engine::Generic(_) => Kernel::Portable,
         }
@@ -464,7 +512,11 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Xts<C> {
     /// Runs the blocks that need no stealing, in groups, advancing
     /// the tweak as it goes.
     fn bulk(&self, data: &mut [u8], t: &mut [u8; BLOCK], encrypt: bool) {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        ))]
         if let Engine::Native(engine) = &self.engine {
             engine.bulk(&self.data, t, data, encrypt);
             return;

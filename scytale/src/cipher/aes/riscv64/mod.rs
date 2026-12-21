@@ -28,9 +28,9 @@ use crate::cipher::{BlockCipher, is};
 /// load can take, so a mode over that cipher uses the portable
 /// construction instead.
 ///
-/// There is no backwards form yet. Every mode with assembly here --
-/// counter mode, GCM, GCM-SIV -- runs the cipher forwards only; a
-/// `decryption` will join this when the first one that needs it does.
+/// There is no backwards form, and none is wanted: the vector
+/// inverse cipher takes the round keys as they are, in the other
+/// order, so a mode that decrypts reads the same schedule.
 pub(crate) trait Keyed {
     /// The keys the rounds run forwards under.
     fn schedule(&self) -> Option<Schedule<'_>>;
@@ -56,9 +56,9 @@ impl<'a> Schedule<'a> {
 
     /// The first round key; the rest follow it, sixteen bytes apart.
     ///
-    /// The loops load fifteen of them whatever the key size, because
-    /// the register numbers cannot be chosen at run time, so this
-    /// points at the whole array rather than at the valid part of it.
+    /// Some loops load fifteen of them whatever the key size, so
+    /// this points at the whole array rather than at the valid part
+    /// of it.
     pub(crate) fn keys(&self) -> *const u32 {
         self.keys.as_ptr()
     }
@@ -71,6 +71,13 @@ impl<'a> Schedule<'a> {
 
 /// How to reach the round keys of the cipher a mode was built over.
 pub(crate) type Keys<C> = for<'a> fn(&'a C) -> Option<Schedule<'a>>;
+
+/// As [`Keys`], with the direction asked for, for a mode whose
+/// engine has the shape of the other architectures', where the
+/// inverse cipher has a schedule of its own. Here the answer is the
+/// same either way.
+pub(crate) type KeysEitherWay<C> =
+    for<'a> fn(&'a C, bool) -> Option<Schedule<'a>>;
 
 /// Every cipher here whose expanded key these instructions can read.
 ///
@@ -103,6 +110,20 @@ macro_rules! forwards {
     };
 }
 
+/// Answers [`keys_either_way`] for one group of types.
+macro_rules! either_way {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            if is::<$ty, C>() {
+                return Some(|cipher, _backwards| {
+                    let any = cipher as &dyn Any;
+                    any.downcast_ref::<$ty>().and_then(Keyed::schedule)
+                });
+            }
+        )*
+    };
+}
+
 /// How to reach `C`'s round keys, or `None` if `C` is not a cipher
 /// whose keys these instructions could read.
 ///
@@ -110,6 +131,12 @@ macro_rules! forwards {
 /// comparison is a constant and all but one folds away.
 pub(crate) fn keys<C: BlockCipher>() -> Option<Keys<C>> {
     keyed!(forwards);
+    None
+}
+
+/// As [`keys`], for a mode with a loop over decryption as well.
+pub(crate) fn keys_either_way<C: BlockCipher>() -> Option<KeysEitherWay<C>> {
+    keyed!(either_way);
     None
 }
 
