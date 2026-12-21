@@ -62,11 +62,15 @@
 //! # }
 //! ```
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-// The loop written out for this processor. Only one architecture
-// has one so far.
+// The loop written out for this processor, on the architectures
+// that have one.
+#[cfg(target_arch = "aarch64")]
+use self::aarch64 as native;
 #[cfg(target_arch = "x86_64")]
 use self::x86_64 as native;
 
@@ -102,15 +106,15 @@ const PROFILES: [Features; KERNELS.len()] = features::profiles_of(KERNELS);
 /// and the list then has the portable row alone anyway, so `C` goes
 /// unread there.
 #[cfg_attr(
-    not(target_arch = "x86_64"),
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
     allow(clippy::extra_unused_type_parameters)
 )]
 fn readable<C: BlockCipher>() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         native::keys_either_way::<C>().is_some()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         true
     }
@@ -128,7 +132,7 @@ pub(super) fn profiles<C: BlockCipher>() -> &'static [Features] {
 
 /// What does the work, settled when the mode is built.
 pub(super) enum Engine<C: BlockCipher> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Native(native::Engine<C>),
     /// What the other arm is written for. On an architecture with no
     /// such arm nothing here names `C`, and the parameter would
@@ -141,7 +145,7 @@ pub(super) enum Engine<C: BlockCipher> {
 impl<C: BlockCipher> Clone for Engine<C> {
     fn clone(&self) -> Self {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(engine) => Engine::Native(engine.clone()),
             Engine::Generic(_) => Engine::Generic(core::marker::PhantomData),
         }
@@ -167,9 +171,9 @@ impl<C: BlockCipher> Engine<C> {
             Kernel::Portable => {
                 Some(Engine::Generic(core::marker::PhantomData))
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             hardware => native::Engine::of(hardware).map(Engine::Native),
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -180,10 +184,13 @@ impl<C: BlockCipher> Engine<C> {
     /// one of the caller's own, or one chosen from another context,
     /// can be on code whose schedule the loop cannot load, and the
     /// engine must then not be the one that tries.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     pub(super) fn over(self, cipher: &C) -> Self {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(_)
                 if !native::keys_either_way::<C>()
                     .is_some_and(|keys| keys(cipher, false).is_some()) =>
@@ -198,7 +205,7 @@ impl<C: BlockCipher> Engine<C> {
     #[cfg(test)]
     pub(super) fn kernel(&self) -> Kernel {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(engine) => engine.kernel(),
             Engine::Generic(_) => Kernel::Portable,
         }
@@ -343,13 +350,16 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Kw<C> {
 /// which is what stops the semiblocks being reordered.
 pub(super) fn wrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
     cipher: &C,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     engine: &Engine<C>,
     forward: bool,
     a: &mut [u8; SEMIBLOCK],
     body: &mut [u8],
 ) -> Result<(), Error> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if let Engine::Native(engine) = engine {
         engine.wrap(cipher, forward, a, body);
         return Ok(());
@@ -375,13 +385,16 @@ pub(super) fn wrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
 /// The inverse of [`wrap_body`]: the same passes, backwards.
 pub(super) fn unwrap_body<C: BlockCipher<Block = [u8; BLOCK]>>(
     cipher: &C,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     engine: &Engine<C>,
     forward: bool,
     a: &mut [u8; SEMIBLOCK],
     body: &mut [u8],
 ) -> Result<(), Error> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if let Engine::Native(engine) = engine {
         engine.unwrap(cipher, forward, a, body);
         return Ok(());

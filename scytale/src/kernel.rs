@@ -64,14 +64,16 @@ crate::features::kernels! {
         Portable => (),
     ];
 
-    /// CFB128's kernels, best first. The loops are VEX-encoded, as
-    /// CBC's are, and only x86-64 has them so far.
+    /// CFB128's kernels, best first. The x86-64 loops are
+    /// VEX-encoded, as CBC's are.
     pub(crate) const CFB128 for cfb128
         tested by crate::cipher::mode::cfb128::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Vaes => (x86_64: Aes, Ssse3, Avx, Avx2, Vaes),
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "aarch64")]
+        Armv8 => (aarch64: Aes),
         Portable => (),
     ];
 
@@ -93,22 +95,26 @@ crate::features::kernels! {
         Portable => (),
     ];
 
-    /// OFB's kernel. The loop is VEX-encoded, as CBC's are, and
-    /// chains, so there is no wider form; only x86-64 has it so far.
+    /// OFB's kernel. The x86-64 loop is VEX-encoded, as CBC's are.
+    /// It chains, so there is no wider form.
     pub(crate) const OFB for ofb
         tested by crate::cipher::mode::ofb::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "aarch64")]
+        Armv8 => (aarch64: Aes),
         Portable => (),
     ];
 
     /// The kernel of the wrapping function KW and KWP share. The
-    /// loop is VEX-encoded, as CBC's are, and chains, so there is no
-    /// wider form; only x86-64 has it so far.
+    /// x86-64 loop is VEX-encoded, as CBC's are. It chains, so there
+    /// is no wider form.
     pub(crate) const KW for kw
         tested by crate::cipher::mode::kw::tests::kernel = [
         #[cfg(target_arch = "x86_64")]
         Aesni => (x86_64: Aes, Ssse3, Avx),
+        #[cfg(target_arch = "aarch64")]
+        Armv8 => (aarch64: Aes),
         Portable => (),
     ];
 

@@ -8,8 +8,9 @@
 //!
 //! Encryption chains: a block cannot start until the one before it
 //! has finished, so there is nothing to interleave and the loop is
-//! one block at a time. All it saves over the portable construction
-//! is the call around each block.
+//! one block at a time. What it saves over the portable construction
+//! is the call around each block, and one of the two XORs that stand
+//! between one block's rounds and the next's.
 //!
 //! Decryption does not chain through the cipher. Every block can be
 //! decrypted at once and only the exclusive or afterwards looks back,
@@ -191,8 +192,33 @@ impl<C: BlockCipher> Engine<C> {
     }
 }
 
+/// Every round of one block in `v0` but the last round key, which
+/// the caller folds into what comes next, at local label `$at`.
+macro_rules! chain_rounds {
+    ($at:literal) => {
+        concat!(
+            "mov {k}, {rk}\n",
+            "mov {n}, {nr}\n",
+            $at,
+            ":\n",
+            "ld1 {{v2.16b}}, [{k}], #16\n",
+            "aese v0.16b, v2.16b\n",
+            "aesmc v0.16b, v0.16b\n",
+            "subs {n}, {n}, #1\n",
+            "b.ne ",
+            $at,
+            "b\n",
+            "ld1 {{v2.16b}}, [{k}]\n",
+            "aese v0.16b, v2.16b\n",
+        )
+    };
+}
+
 /// Folds a run of blocks into a CBC-MAC chain, keeping the chain in
 /// its register throughout and storing only the last.
+///
+/// The last round key is folded into the next block as
+/// [`encrypt_chain`] folds it.
 ///
 /// # Safety
 /// Requires the AES instructions; `rk` must point at `rounds + 1`
@@ -209,24 +235,24 @@ unsafe fn mac_chain(
     unsafe {
         core::arch::asm!(
             "ld1 {{v0.16b}}, [{chain}]",
-            "3:",
+            "ld1 {{v3.16b}}, [{last}]",
             "ld1 {{v1.16b}}, [{data}], #16",
             "eor v0.16b, v0.16b, v1.16b",
-            "mov {k}, {rk}",
-            "mov {n}, {nr}",
-            "2:",
-            "ld1 {{v2.16b}}, [{k}], #16",
-            "aese v0.16b, v2.16b",
-            "aesmc v0.16b, v0.16b",
-            "subs {n}, {n}, #1",
-            "b.ne 2b",
-            "ld1 {{v2.16b, v3.16b}}, [{k}]",
-            "aese v0.16b, v2.16b",
-            "eor v0.16b, v0.16b, v3.16b",
+            "subs {blocks}, {blocks}, #1",
+            "b.eq 5f",
+            "3:",
+            "ld1 {{v1.16b}}, [{data}], #16",
+            "eor v1.16b, v1.16b, v3.16b",
+            chain_rounds!("2"),
+            "eor v0.16b, v0.16b, v1.16b",
             "subs {blocks}, {blocks}, #1",
             "b.ne 3b",
+            "5:",
+            chain_rounds!("4"),
+            "eor v0.16b, v0.16b, v3.16b",
             "st1 {{v0.16b}}, [{chain}]",
             rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
             nr = in(reg) rounds - 1,
             chain = in(reg) chain,
             data = inout(reg) data => _,
@@ -241,6 +267,15 @@ unsafe fn mac_chain(
 
 /// Encrypts a whole message, one block at a time, since each waits on
 /// the one before it.
+///
+/// The chain waits on every round of the block before it, so its
+/// latency is the whole cost. The last round ends by XORing in its
+/// round key, and what happens to the chain next is one more XOR,
+/// the next block of plaintext. The two are folded into one value
+/// made aside from the chain, so one XOR stands between a block's
+/// rounds and the next's and not two; `aese` takes the first round
+/// key itself. The ciphertext is the chain with the last round key
+/// alone, taken aside to be stored.
 ///
 /// # Safety
 /// Requires the AES instructions; `rk` must point at `rounds + 1`
@@ -257,25 +292,27 @@ unsafe fn encrypt_chain(
     unsafe {
         core::arch::asm!(
             "ld1 {{v0.16b}}, [{chain}]",
-            "3:",
+            "ld1 {{v3.16b}}, [{last}]",
             "ld1 {{v1.16b}}, [{data}]",
             "eor v0.16b, v0.16b, v1.16b",
-            "mov {k}, {rk}",
-            "mov {n}, {nr}",
-            "2:",
-            "ld1 {{v2.16b}}, [{k}], #16",
-            "aese v0.16b, v2.16b",
-            "aesmc v0.16b, v0.16b",
-            "subs {n}, {n}, #1",
-            "b.ne 2b",
-            "ld1 {{v2.16b, v3.16b}}, [{k}]",
-            "aese v0.16b, v2.16b",
-            "eor v0.16b, v0.16b, v3.16b",
-            "st1 {{v0.16b}}, [{data}], #16",
+            "subs {blocks}, {blocks}, #1",
+            "b.eq 5f",
+            "3:",
+            "ldr q1, [{data}, #16]",
+            "eor v1.16b, v1.16b, v3.16b",
+            chain_rounds!("2"),
+            "eor v4.16b, v0.16b, v3.16b",
+            "eor v0.16b, v0.16b, v1.16b",
+            "st1 {{v4.16b}}, [{data}], #16",
             "subs {blocks}, {blocks}, #1",
             "b.ne 3b",
+            "5:",
+            chain_rounds!("4"),
+            "eor v0.16b, v0.16b, v3.16b",
+            "st1 {{v0.16b}}, [{data}]",
             "st1 {{v0.16b}}, [{chain}]",
             rk = in(reg) rk,
+            last = in(reg) rk.add(4 * rounds),
             nr = in(reg) rounds - 1,
             chain = in(reg) chain,
             data = inout(reg) data => _,
@@ -283,6 +320,7 @@ unsafe fn encrypt_chain(
             k = out(reg) _,
             n = out(reg) _,
             out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _,
             options(nostack),
         );
     }
