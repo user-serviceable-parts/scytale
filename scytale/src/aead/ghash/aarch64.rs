@@ -25,15 +25,18 @@ const POLYNOMIAL: u64 = 0xc200_0000_0000_0000;
 /// and it is what fixes the size of the table of powers.
 pub(super) const GROUP: usize = super::MAX_GROUP;
 
-/// Multiplies in the whole of `blocks`, which is [`GROUP`] blocks,
-/// leaving the running hash in `value`.
+/// Multiplies in the whole of `blocks`, which is one to [`GROUP`]
+/// whole blocks, leaving the running hash in `value`.
 ///
-/// The eight products are accumulated unreduced, in three registers
+/// The products are accumulated unreduced, in three registers
 /// holding the low, middle and high thirds of the 256-bit sum, and
 /// reduced once at the end. Nothing in the loop depends on the
 /// iteration before it, so the multiplier stays busy, and the
 /// reduction, which is a chain that nothing can be spread across,
-/// falls due once for eight blocks rather than once for each.
+/// falls due once for the run rather than once for each block. A
+/// run shorter than a group starts further down the table of powers
+/// and is otherwise the same, so the last blocks of a message pay
+/// for one reduction between them too.
 ///
 /// # Three multiplications a block rather than four
 ///
@@ -52,19 +55,20 @@ pub(super) const GROUP: usize = super::MAX_GROUP;
 /// multiply they replace.
 ///
 /// # Safety
-/// Requires the polynomial multiply, and `blocks` must be exactly
-/// [`GROUP`] blocks long. `powers` holds the prepared powers of the
-/// subkey, `H` first, so the last block meets `H` and the first meets
-/// `H^8`.
+/// Requires the polynomial multiply, and `blocks` must be one to
+/// [`GROUP`] whole blocks. `powers` holds the prepared powers of the
+/// subkey, `H` first, so the last block meets `H` and the first of a
+/// whole group meets `H^8`.
 #[target_feature(enable = "aes")]
-pub(crate) unsafe fn multiply_group(
+pub(crate) unsafe fn multiply_run(
     value: &mut [u64; 2],
     powers: &[[u64; 2]; super::MAX_GROUP],
     blocks: &[u8],
 ) {
     unsafe {
-        debug_assert_eq!(blocks.len(), GROUP * super::BLOCK);
-        let count = GROUP as u64;
+        let count = blocks.len() / super::BLOCK;
+        debug_assert!(blocks.len().is_multiple_of(super::BLOCK));
+        debug_assert!((1..=GROUP).contains(&count));
         core::arch::asm!(
             "movi   v0.16b, #0",
             "movi   v1.16b, #0",
@@ -131,7 +135,7 @@ pub(crate) unsafe fn multiply_group(
             value = in(reg) value.as_mut_ptr(),
             // The first block meets the highest power, so this walks
             // backwards through the table.
-            powers = inout(reg) powers.as_ptr().add(GROUP - 1) => _,
+            powers = inout(reg) powers.as_ptr().add(count - 1) => _,
             blocks = inout(reg) blocks.as_ptr() => _,
             count = inout(reg) count => _,
             polynomial = in(reg) POLYNOMIAL,
@@ -141,6 +145,21 @@ pub(crate) unsafe fn multiply_group(
             options(nostack),
         );
     }
+}
+
+/// Multiplies in the whole of `blocks`, which is [`GROUP`] blocks.
+///
+/// # Safety
+/// As [`multiply_run`], with `blocks` exactly [`GROUP`] blocks long.
+#[target_feature(enable = "aes")]
+pub(crate) unsafe fn multiply_group(
+    value: &mut [u64; 2],
+    powers: &[[u64; 2]; super::MAX_GROUP],
+    blocks: &[u8],
+) {
+    debug_assert_eq!(blocks.len(), GROUP * super::BLOCK);
+    // SAFETY: the caller's, and a group is a run.
+    unsafe { multiply_run(value, powers, blocks) }
 }
 
 /// The processor's polynomial multiply. A value exists only by way
