@@ -6,8 +6,8 @@
 //! halves, so a round is two of those plus two xors for the key;
 //! `aes64es` is the final round without MixColumns. `aes64dsm`,
 //! `aes64ds` and `aes64im` are the decryption counterparts, and
-//! `aes64ks1i`/`aes64ks2` build the key schedule. The loops handle one
-//! block at a time.
+//! `aes64ks1i`/`aes64ks2` build the key schedule. The loops handle
+//! two blocks at a time.
 //!
 //! The S-box lives in hardware, so this implementation does not leak
 //! key material through cache timing.
@@ -425,125 +425,152 @@ unsafe fn inv_mix_columns(half: u64) -> u64 {
 }
 
 // The block loops below are hand-written so the instruction order can
-// be tuned. One block per iteration: its halves live
-// in a register pair, the middle rounds loop over the key pointer so
-// one body serves all key sizes. `aes64esm t, lo, hi` makes the new
-// low half, `aes64esm hi, hi, lo` the new high half in place, then
-// the key halves are xored in.
+// be tuned. A block's halves live in a register pair, and the middle
+// rounds loop over the key pointer so one body serves all key sizes.
+// `aes64esm t, lo, hi` makes the new low half, `aes64esm hi, hi, lo`
+// the new high half in place, then the key halves are xored in.
+//
+// Blocks go two at a time while there are two. A round of one block
+// is two instructions that wait on the round before, so a core that
+// can run more than that at once has nothing else to run; the second
+// block is that something, and shares the first's key loads and its
+// loop.
 
-/// Encrypts `blocks` blocks at `data` with `rounds` rounds.
-///
-/// # Safety
-/// Requires Zkne; `rk` must point at `rounds + 1` round keys
-/// (two halves each), `data` at `blocks * 16` writable bytes, and
-/// `blocks >= 1`.
-unsafe fn encrypt(rk: *const u64, rounds: usize, data: *mut u8, blocks: usize) {
-    unsafe {
-        core::arch::asm!(
-            ".option push",
-            ".option arch, +zkne",
-            "3:",
-            "ld      {l}, 0({data})",
-            "ld      {h}, 8({data})",
-            "ld      {kl}, 0({rk})",
-            "ld      {kh}, 8({rk})",
-            "xor     {l}, {l}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "addi    {k}, {rk}, 16",
-            "mv      {n}, {nr}",
-            "2:",
-            "ld      {kl}, 0({k})",
-            "ld      {kh}, 8({k})",
-            "aes64esm {t}, {l}, {h}",
-            "aes64esm {h}, {h}, {l}",
-            "xor     {l}, {t}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "addi    {k}, {k}, 16",
-            "addi    {n}, {n}, -1",
-            "bnez    {n}, 2b",
-            "ld      {kl}, 0({k})",
-            "ld      {kh}, 8({k})",
-            "aes64es {t}, {l}, {h}",
-            "aes64es {h}, {h}, {l}",
-            "xor     {l}, {t}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "sd      {l}, 0({data})",
-            "sd      {h}, 8({data})",
-            "addi    {data}, {data}, 16",
-            "addi    {blocks}, {blocks}, -1",
-            "bnez    {blocks}, 3b",
-            ".option pop",
-            rk = in(reg) rk,
-            nr = in(reg) rounds - 1,
-            data = inout(reg) data => _,
-            blocks = inout(reg) blocks => _,
-            k = out(reg) _,
-            n = out(reg) _,
-            kl = out(reg) _,
-            kh = out(reg) _,
-            l = out(reg) _,
-            h = out(reg) _,
-            t = out(reg) _,
-            options(nostack),
-        );
-    }
+/// One round of the block in `$l` and `$h` under the key halves in
+/// hand, by instruction `$op`, with `$t` as scratch.
+macro_rules! zkn_round {
+    ($op:literal, $l:literal, $h:literal, $t:literal) => {
+        concat!(
+            $op,
+            " {",
+            $t,
+            "}, {",
+            $l,
+            "}, {",
+            $h,
+            "}\n",
+            $op,
+            " {",
+            $h,
+            "}, {",
+            $h,
+            "}, {",
+            $l,
+            "}\n",
+            "xor {",
+            $l,
+            "}, {",
+            $t,
+            "}, {kl}\n",
+            "xor {",
+            $h,
+            "}, {",
+            $h,
+            "}, {kh}\n",
+        )
+    };
 }
 
-/// Decrypts `blocks` blocks at `data` with `rounds` rounds, using the
-/// inverse-cipher round keys.
-///
-/// # Safety
-/// Requires Zknd; `rk` must point at `rounds + 1` round keys
-/// (two halves each), `data` at `blocks * 16` writable bytes, and
-/// `blocks >= 1`.
-unsafe fn decrypt(rk: *const u64, rounds: usize, data: *mut u8, blocks: usize) {
-    unsafe {
-        core::arch::asm!(
-            ".option push",
-            ".option arch, +zknd",
-            "3:",
-            "ld      {l}, 0({data})",
-            "ld      {h}, 8({data})",
-            "ld      {kl}, 0({rk})",
-            "ld      {kh}, 8({rk})",
-            "xor     {l}, {l}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "addi    {k}, {rk}, 16",
-            "mv      {n}, {nr}",
-            "2:",
-            "ld      {kl}, 0({k})",
-            "ld      {kh}, 8({k})",
-            "aes64dsm {t}, {l}, {h}",
-            "aes64dsm {h}, {h}, {l}",
-            "xor     {l}, {t}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "addi    {k}, {k}, 16",
-            "addi    {n}, {n}, -1",
-            "bnez    {n}, 2b",
-            "ld      {kl}, 0({k})",
-            "ld      {kh}, 8({k})",
-            "aes64ds {t}, {l}, {h}",
-            "aes64ds {h}, {h}, {l}",
-            "xor     {l}, {t}, {kl}",
-            "xor     {h}, {h}, {kh}",
-            "sd      {l}, 0({data})",
-            "sd      {h}, 8({data})",
-            "addi    {data}, {data}, 16",
-            "addi    {blocks}, {blocks}, -1",
-            "bnez    {blocks}, 3b",
-            ".option pop",
-            rk = in(reg) rk,
-            nr = in(reg) rounds - 1,
-            data = inout(reg) data => _,
-            blocks = inout(reg) blocks => _,
-            k = out(reg) _,
-            n = out(reg) _,
-            kl = out(reg) _,
-            kh = out(reg) _,
-            l = out(reg) _,
-            h = out(reg) _,
-            t = out(reg) _,
-            options(nostack),
-        );
-    }
+/// Defines `fn $name(rk, rounds, data, blocks)`: every block at
+/// `data` through the rounds, by the middle-round instruction `$mid`
+/// and the last-round instruction `$last` of extension `$arch`.
+macro_rules! zkn_body {
+    ($name:ident, $arch:literal, $mid:literal, $last:literal) => {
+        /// # Safety
+        /// Requires the extension; `rk` must point at `rounds + 1`
+        /// round keys for this direction (two halves each), `data`
+        /// at `blocks * 16` writable bytes, and `blocks >= 1`.
+        unsafe fn $name(
+            rk: *const u64,
+            rounds: usize,
+            data: *mut u8,
+            blocks: usize,
+        ) {
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    concat!(".option arch, +", $arch),
+                    "li      {two}, 2",
+                    "bltu    {blocks}, {two}, 5f",
+                    "4:",
+                    "ld      {l}, 0({data})",
+                    "ld      {h}, 8({data})",
+                    "ld      {l1}, 16({data})",
+                    "ld      {h1}, 24({data})",
+                    "ld      {kl}, 0({rk})",
+                    "ld      {kh}, 8({rk})",
+                    "xor     {l}, {l}, {kl}",
+                    "xor     {h}, {h}, {kh}",
+                    "xor     {l1}, {l1}, {kl}",
+                    "xor     {h1}, {h1}, {kh}",
+                    "addi    {k}, {rk}, 16",
+                    "mv      {n}, {nr}",
+                    "2:",
+                    "ld      {kl}, 0({k})",
+                    "ld      {kh}, 8({k})",
+                    zkn_round!($mid, "l", "h", "t"),
+                    zkn_round!($mid, "l1", "h1", "t1"),
+                    "addi    {k}, {k}, 16",
+                    "addi    {n}, {n}, -1",
+                    "bnez    {n}, 2b",
+                    "ld      {kl}, 0({k})",
+                    "ld      {kh}, 8({k})",
+                    zkn_round!($last, "l", "h", "t"),
+                    zkn_round!($last, "l1", "h1", "t1"),
+                    "sd      {l}, 0({data})",
+                    "sd      {h}, 8({data})",
+                    "sd      {l1}, 16({data})",
+                    "sd      {h1}, 24({data})",
+                    "addi    {data}, {data}, 32",
+                    "addi    {blocks}, {blocks}, -2",
+                    "bgeu    {blocks}, {two}, 4b",
+                    // One block is left, or none.
+                    "5:",
+                    "beqz    {blocks}, 7f",
+                    "ld      {l}, 0({data})",
+                    "ld      {h}, 8({data})",
+                    "ld      {kl}, 0({rk})",
+                    "ld      {kh}, 8({rk})",
+                    "xor     {l}, {l}, {kl}",
+                    "xor     {h}, {h}, {kh}",
+                    "addi    {k}, {rk}, 16",
+                    "mv      {n}, {nr}",
+                    "6:",
+                    "ld      {kl}, 0({k})",
+                    "ld      {kh}, 8({k})",
+                    zkn_round!($mid, "l", "h", "t"),
+                    "addi    {k}, {k}, 16",
+                    "addi    {n}, {n}, -1",
+                    "bnez    {n}, 6b",
+                    "ld      {kl}, 0({k})",
+                    "ld      {kh}, 8({k})",
+                    zkn_round!($last, "l", "h", "t"),
+                    "sd      {l}, 0({data})",
+                    "sd      {h}, 8({data})",
+                    "7:",
+                    ".option pop",
+                    rk = in(reg) rk,
+                    nr = in(reg) rounds - 1,
+                    data = inout(reg) data => _,
+                    blocks = inout(reg) blocks => _,
+                    two = out(reg) _,
+                    k = out(reg) _,
+                    n = out(reg) _,
+                    kl = out(reg) _,
+                    kh = out(reg) _,
+                    l = out(reg) _,
+                    h = out(reg) _,
+                    t = out(reg) _,
+                    l1 = out(reg) _,
+                    h1 = out(reg) _,
+                    t1 = out(reg) _,
+                    options(nostack),
+                );
+            }
+        }
+    };
 }
+
+// Encryption, and decryption under the inverse-cipher round keys.
+zkn_body!(encrypt, "zkne", "aes64esm", "aes64es");
+zkn_body!(decrypt, "zknd", "aes64dsm", "aes64ds");

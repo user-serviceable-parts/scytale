@@ -678,6 +678,44 @@ mod tests {
         agrees::<Aes128, 16>(under);
         agrees::<Aes192, 24>(under);
         agrees::<Aes256, 32>(under);
+        takes_nothing_from_the_last_key::<Aes128, 16>(under);
+        takes_nothing_from_the_last_key::<Aes192, 24>(under);
+        takes_nothing_from_the_last_key::<Aes256, 32>(under);
+    }
+
+    /// A call right after one under another key, at each block count
+    /// a short body serves.
+    ///
+    /// A kernel that keeps round keys in registers can leave them
+    /// there, and a body that forgot to load one would then pass any
+    /// test that uses a single key throughout.
+    fn takes_nothing_from_the_last_key<C, const K: usize>(
+        under: &features::Under,
+    ) where
+        C: BlockCipher<Block = [u8; BLOCK_SIZE], Key = Key<[u8; K]>>,
+    {
+        let first = Key::from(core::array::from_fn(|i| (i * 29 + K) as u8));
+        let second = Key::from(core::array::from_fn(|i| (i * 53 + 1) as u8));
+        let mut plain = [[0u8; BLOCK_SIZE]; 3];
+        for (i, b) in plain.as_flattened_mut().iter_mut().enumerate() {
+            *b = (i * 11 + K) as u8;
+        }
+        // The reference runs first, so that nothing comes between the
+        // two calls under the kernel.
+        let mut sealed = plain;
+        C::new(Context::portable(), &second).encrypt(&mut sealed);
+        let before = C::new(under.ctx(), &first);
+        let after = C::new(under.ctx(), &second);
+        for n in 1..=plain.len() {
+            let mut scratch = plain;
+            let mut got = sealed;
+            before.encrypt(&mut scratch[..n]);
+            after.decrypt(&mut got[..n]);
+            assert_eq!(got[..n], plain[..n], "decrypt {K} {n}");
+            before.decrypt(&mut scratch[..n]);
+            after.encrypt(&mut got[..n]);
+            assert_eq!(got[..n], sealed[..n], "encrypt {K} {n}");
+        }
     }
 
     /// FIPS 197 appendix C, at each width.

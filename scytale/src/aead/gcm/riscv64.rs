@@ -29,7 +29,7 @@
 //! v4      the data on its way past, and the adder's scratch
 //! v8      the running counters, as plain numbers
 //! v12     the pass being worked on
-//! v16-v30 the fifteen round keys, one register each
+//! v16-v30 the round keys, one register each, up to fifteen
 //! v31     the running hash
 //! ```
 //!
@@ -457,7 +457,7 @@ macro_rules! siv_body {
     ($name:ident, $first:literal, [$($mid:literal),*], $last:literal) => {
         /// # Safety
         /// Requires the vector AES instructions with VLEN >= 128; `rk`
-        /// must point at 15 round keys and `data` at `blocks`
+        /// must point at this key size's round keys and `data` at `blocks`
         /// writable blocks, `blocks >= 1`.
         unsafe fn $name(
             rk: *const u32,
@@ -473,35 +473,13 @@ macro_rules! siv_body {
                     ".option push",
                     ".option arch, +v, +zvkned",
                     "vsetivli zero, 4, e32, m1, ta, ma",
-                    "vle32.v v16, ({rk})",
+                    // The keys this key size has, and no others.
+                    concat!("vle32.v ", $first, ", ({rk})"),
+                    $(concat!(
+                        "addi {rk}, {rk}, 16\n",
+                        "vle32.v ", $mid, ", ({rk})"),)*
                     "addi {rk}, {rk}, 16",
-                    "vle32.v v17, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v18, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v19, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v20, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v21, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v22, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v23, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v24, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v25, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v26, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v27, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v28, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v29, ({rk})",
-                    "addi {rk}, {rk}, 16",
-                    "vle32.v v30, ({rk})",
+                    concat!("vle32.v ", $last, ", ({rk})"),
                     // Element `i` is word `i & 3` of block `i >> 2`,
                     // and word 0 is the counter.
                     // Never ask for more than a register group holds. Asked
@@ -606,7 +584,7 @@ siv_body!(
 ///
 /// # Safety
 /// Requires the vector AES instructions and a byte reverse; `rk` must
-/// point at 15 round keys and `block` at a writable block.
+/// point at `rounds + 1` round keys and `block` at a writable block.
 unsafe fn encrypt_one(rk: *const u32, rounds: usize, block: *mut u8) {
     unsafe {
         core::arch::asm!(
@@ -650,8 +628,8 @@ macro_rules! body {
      $hash:literal, $temp:literal, $store:literal) => {
         /// # Safety
         /// Requires the vector AES instructions, a byte reverse and
-        /// `vgmul`, with VLEN >= 128; `rk` must point at 15 round
-        /// keys, `data` at `groups * 64` writable bytes with
+        /// `vgmul`, with VLEN >= 128; `rk` must point at this key
+        /// size's round keys, `data` at `groups * 64` writable bytes with
         /// `groups >= 1`, `y` at a block and `powers` at [`GROUP`]
         /// prepared powers of the subkey, highest first.
         #[allow(clippy::too_many_arguments)]
@@ -672,35 +650,13 @@ macro_rules! body {
                     ".option arch, +v, +zvkned, +zvkb, +zvkg",
                     // The round keys, one to a register.
                     "vsetivli zero, 4, e32, m1, ta, ma",
-                    "vle32.v v16, ({k})",
+                    // The keys this key size has, and no others.
+                    concat!("vle32.v ", $first, ", ({k})"),
+                    $(concat!(
+                        "addi {k}, {k}, 16\n",
+                        "vle32.v ", $mid, ", ({k})"),)*
                     "addi {k}, {k}, 16",
-                    "vle32.v v17, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v18, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v19, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v20, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v21, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v22, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v23, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v24, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v25, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v26, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v27, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v28, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v29, ({k})",
-                    "addi {k}, {k}, 16",
-                    "vle32.v v30, ({k})",
+                    concat!("vle32.v ", $last, ", ({k})"),
                     // The running hash, in the order the instruction
                     // wants it.
                     "vle32.v v31, ({y})",
