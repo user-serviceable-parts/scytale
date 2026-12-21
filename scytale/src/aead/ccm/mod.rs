@@ -215,10 +215,9 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         tag: &mut [u8],
     ) -> Result<(), Error> {
         check(nonce, data.len(), tag.len())?;
-        let (mac, s0) = self.crypt(nonce, aad, data, tag.len(), true)?;
-        for (t, (m, s)) in tag.iter_mut().zip(mac.iter().zip(&s0)) {
-            *t = m ^ s;
-        }
+        let mut full = [0u8; BLOCK];
+        self.crypt(nonce, aad, data, tag.len(), true, &mut full);
+        tag.copy_from_slice(&full[..tag.len()]);
         Ok(())
     }
 
@@ -237,9 +236,8 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         check(nonce, data.len(), tag.len())?;
         // The MAC covers the plaintext, so the message is decrypted
         // as the tag is taken and checked over the result.
-        let (mut expected, s0) =
-            self.crypt(nonce, aad, data, tag.len(), false)?;
-        xor(&mut expected, &s0);
+        let mut expected = [0u8; BLOCK];
+        self.crypt(nonce, aad, data, tag.len(), false, &mut expected);
         if constant_time::equal(&expected[..tag.len()], tag) {
             Ok(())
         } else {
@@ -250,8 +248,22 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
 
     /// Runs the keystream over `data` from counter one and the MAC
     /// over its plaintext, which is `data` before the keystream when
-    /// `encrypt` and after it otherwise. Returns the MAC, unmasked,
-    /// and counter zero encrypted, which masks it.
+    /// `encrypt` and after it otherwise. Writes the tag at its
+    /// longest to `full`: the MAC under counter zero encrypted.
+    ///
+    /// # Why the blocks stay where they are written
+    ///
+    /// The message's first blocks leave the cipher in one store
+    /// each, and each is read where it lies by a read of its own
+    /// size. Handed on by value, two at a time, they were moved by a
+    /// read as wide as both, which no one store can be forwarded to:
+    /// the read then waits for both stores to leave the store buffer,
+    /// which they do only once everything before them has, the whole
+    /// of the last message included. Decrypting, where the MAC waits
+    /// on the keystream, that made every message wait for the one
+    /// before, and cost one of 64 bytes three quarters as much again.
+    /// The tag is made here for the same reason, from the MAC and
+    /// its mask in place.
     fn crypt(
         &self,
         nonce: &[u8],
@@ -259,82 +271,140 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         data: &mut [u8],
         tag_len: usize,
         encrypt: bool,
-    ) -> Result<([u8; BLOCK], [u8; BLOCK]), Error> {
-        let mut counter = [0u8; BLOCK];
-        counter[0] = (14 - nonce.len()) as u8;
-        counter[1..=nonce.len()].copy_from_slice(nonce);
-        let mut s0 = counter;
-        self.ctr.cipher().encrypt_one(&mut s0);
+        full: &mut [u8; BLOCK],
+    ) {
+        let (a0, b0) = first_blocks(nonce, aad, data.len(), tag_len);
+        // Counter zero encrypted, which masks the tag; the MAC's
+        // first block encrypted, which is its chain so far; counter
+        // one, where the keystream starts; and, where `ahead` says
+        // so, the keystream block at the counter, which the loop
+        // written out keeps in hand.
+        //
         // `check` has bounded the message to the counter field, so
         // counting across the whole block never reaches the nonce.
-        counter[BLOCK - 1] = 1;
+        let mut first = [[0u8; BLOCK]; 4];
+        let mut ahead = self.start(a0, b0, &mut first);
+        let [s0, chain, counter, keystream] = &mut first;
 
-        let mut mac = self.header(nonce, aad, data.len(), tag_len);
+        let mut mac = self.header(chain, aad);
         let (whole, tail) = data.split_at_mut(data.len() / BLOCK * BLOCK);
-        if !self.interleaved(&mut mac.chain, &mut counter, whole, encrypt) {
-            if encrypt {
-                mac.update(whole);
-                self.ctr.apply_blocks(&mut counter, whole);
-            } else {
-                self.ctr.apply_blocks(&mut counter, whole);
-                mac.update(whole);
+        if !whole.is_empty() {
+            let kept = ahead.then_some(&mut *keystream);
+            let chain = &mut mac.chain;
+            if !self.interleaved(chain, counter, kept, whole, encrypt) {
+                // The block in hand is the keystream of a counter
+                // this is about to pass.
+                ahead = false;
+                if encrypt {
+                    mac.update(whole);
+                    self.ctr.apply_blocks(counter, whole);
+                } else {
+                    self.ctr.apply_blocks(counter, whole);
+                    mac.update(whole);
+                }
             }
         }
-        if encrypt {
-            mac.update(tail);
-            self.ctr.encrypt(&counter, tail);
-        } else {
-            self.ctr.encrypt(&counter, tail);
-            mac.update(tail);
+        // A message of whole blocks has no more to do, and is not
+        // made to set a keystream up to find that out.
+        if !tail.is_empty() {
+            let apply = |tail: &mut [u8]| {
+                if ahead {
+                    xor(tail, &keystream[..tail.len()]);
+                } else {
+                    self.ctr.encrypt(counter, tail);
+                }
+            };
+            if encrypt {
+                mac.update(tail);
+                apply(tail);
+            } else {
+                apply(tail);
+                mac.update(tail);
+            }
+            mac.pad();
         }
-        mac.pad();
-        Ok((mac.chain, s0))
+        for (f, (m, s)) in full.iter_mut().zip(mac.chain.iter().zip(&*s0)) {
+            *f = m ^ s;
+        }
     }
 
     /// Both halves over whole blocks in one loop, where there is one;
-    /// returns whether it ran.
+    /// returns whether it ran. `ahead` is the keystream block at
+    /// `counter` where the start left one, and is kept so.
     fn interleaved(
         &self,
         chain: &mut [u8; BLOCK],
         counter: &mut [u8; BLOCK],
+        ahead: Option<&mut [u8; BLOCK]>,
         whole: &mut [u8],
         encrypt: bool,
     ) -> bool {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        if let Some(native) = &self.native {
-            return native.run(
-                self.ctr.cipher(),
-                chain,
-                counter,
-                whole,
-                encrypt,
-            );
+        let cipher = self.ctr.cipher();
+        // The loop here starts from a keystream block already made,
+        // which only its own start leaves.
+        #[cfg(target_arch = "x86_64")]
+        return match (&self.native, ahead) {
+            (Some(native), Some(ahead)) => {
+                native.run(cipher, chain, counter, ahead, whole, encrypt)
+            }
+            _ => false,
+        };
+        #[cfg(target_arch = "aarch64")]
+        return match (&self.native, ahead) {
+            (Some(native), _) => {
+                native.run(cipher, chain, counter, whole, encrypt)
+            }
+            _ => false,
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (cipher, chain, counter, ahead, whole, encrypt);
+            false
         }
-        let _ = (chain, counter, whole, encrypt);
+    }
+
+    /// A message's first blocks through the cipher, into `first`:
+    /// counter zero encrypted, the MAC's first block encrypted, and
+    /// counter one. `a0` and `b0` are counter zero and the MAC's
+    /// first block, as [`first_blocks`] makes them. Returns whether
+    /// the fourth was written too: counter one encrypted, the first
+    /// block of keystream.
+    ///
+    /// Neither encryption waits on the other, and the MAC's first
+    /// block is chained from nothing, so where there is a loop
+    /// written out they go through the cipher side by side, and
+    /// counter one with them, from registers and to one store each.
+    /// Through the cipher's own call a block at a time, and with the
+    /// blocks built in memory a byte at a time, they were a third of
+    /// a short message's cost, and the loop that came next read each
+    /// block back whole before its bytes had landed, and waited for
+    /// them.
+    fn start(&self, a0: u128, b0: u128, first: &mut [[u8; BLOCK]; 4]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(native) = &self.native
+            && native.start(self.ctr.cipher(), a0, b0, first)
+        {
+            return true;
+        }
+        let [s0, chain, counter, _] = first;
+        (*s0, *chain) = (a0.to_le_bytes(), b0.to_le_bytes());
+        *counter = (a0 | ONE).to_le_bytes();
+        // Each is read whole by what comes next, and written as the
+        // two halves of a number it would not be there to read.
+        #[cfg(target_arch = "x86_64")]
+        for block in [&mut *s0, &mut *chain, &mut *counter] {
+            crate::aead::gcm::native::whole(block);
+        }
+        self.ctr.cipher().encrypt_one(chain);
+        self.ctr.cipher().encrypt_one(s0);
         false
     }
 
-    /// The CBC-MAC over the lengths, the nonce and `aad`, ready for
-    /// the plaintext.
-    fn header(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        length: usize,
-        tag_len: usize,
-    ) -> Mac<'_, C> {
-        let q = 15 - nonce.len();
-        let mut b0 = [0u8; BLOCK];
-        let adata = if aad.is_empty() { 0 } else { 0x40 };
-        b0[0] = adata | (((tag_len - 2) / 2) as u8) << 3 | (q - 1) as u8;
-        b0[1..=nonce.len()].copy_from_slice(nonce);
-        // The length is at most q bytes wide, which `check` enforced;
-        // the leading bytes of a u64 that do not fit are zero.
-        let length = (length as u64).to_be_bytes();
-        b0[BLOCK - q..].copy_from_slice(&length[8 - q.min(8)..]);
-
+    /// The CBC-MAC from `chain`, its first block already through the
+    /// cipher, over `aad`: ready for the plaintext.
+    fn header(&self, chain: &[u8; BLOCK], aad: &[u8]) -> Mac<'_, C> {
         let mut mac = Mac::new(self.ctr.cipher(), &self.chain);
-        mac.update(&b0);
+        mac.chain = *chain;
         if !aad.is_empty() {
             let (prefix, n) = aad_length(aad.len() as u64);
             mac.update(&prefix[..n]);
@@ -343,6 +413,57 @@ impl<C: BlockCipher<Block = [u8; BLOCK]>> Ccm<C> {
         }
         mac
     }
+}
+
+/// A counter of one in a block held as a little-endian number: the
+/// counter field is big-endian and ends the block.
+const ONE: u128 = 1 << 120;
+
+/// A nonce of 7 to 13 bytes where a block has it, from the second
+/// byte, with the block held as a little-endian number.
+///
+/// Made from three reads that overlap and no writes. Copied into a
+/// block a byte at a time and read back whole, it is not there yet
+/// when the read comes.
+fn place(nonce: &[u8]) -> u128 {
+    let word = |at: usize| {
+        let b = [nonce[at], nonce[at + 1], nonce[at + 2], nonce[at + 3]];
+        u64::from(u32::from_le_bytes(b))
+    };
+    let len = nonce.len();
+    debug_assert!((MIN_NONCE..=MAX_NONCE).contains(&len));
+    // The first seven bytes, which every nonce has.
+    let head = word(0) | word(3) << 24;
+    // The rest are the end of the last eight, where there are eight.
+    // How long the nonce is is no secret.
+    let rest = if len > MIN_NONCE {
+        (word(len - 8) | word(len - 4) << 32) >> (8 * (15 - len))
+    } else {
+        0
+    };
+    (u128::from(head) | u128::from(rest) << 56) << 8
+}
+
+/// Counter zero, and the MAC's first block, each as a little-endian
+/// number. The first is the width of the counter field and the
+/// nonce, with the counter at nothing. The second has the same two,
+/// and with them the length of the tag, whether there is additional
+/// data, and the length of the message where the counter would be.
+fn first_blocks(
+    nonce: &[u8],
+    aad: &[u8],
+    length: usize,
+    tag_len: usize,
+) -> (u128, u128) {
+    let q = 15 - nonce.len();
+    let a0 = place(nonce) | (q - 1) as u128;
+    let adata = if aad.is_empty() { 0 } else { 0x40 };
+    let flags = adata | ((tag_len - 2) / 2) << 3;
+    // The length is at most q bytes wide, which `check` enforced, so
+    // written big-endian at the end of the block it stays clear of
+    // the nonce.
+    let b0 = a0 | flags as u128 | (length as u128).swap_bytes();
+    (a0, b0)
 }
 
 /// The interleaved loop for the kernel counter mode would take, where
@@ -508,6 +629,8 @@ pub(crate) mod tests {
         sp800_38c_example_4(under);
         rfc3610_packets_1_to_3(under);
         kernels_agree(under);
+        #[cfg(target_arch = "x86_64")]
+        the_loop_stops_short_of_the_carry(under);
     }
 
     fn counting(start: u8, n: usize) -> Vec<u8> {
@@ -611,6 +734,47 @@ pub(crate) mod tests {
 
     /// The length prefix switches form exactly where the standard
     /// says.
+    /// The first blocks made as numbers are the ones the standard
+    /// lays out a byte at a time: for every length of nonce, with
+    /// and without additional data, at each length of tag and at
+    /// message lengths that fill the counter field.
+    #[test]
+    fn first_blocks_are_the_standards() {
+        let nonce: [u8; MAX_NONCE] =
+            core::array::from_fn(|i| 0xa1u8.wrapping_add(17 * i as u8));
+        for len in MIN_NONCE..=MAX_NONCE {
+            let nonce = &nonce[..len];
+            let q = 15 - len;
+            let most = if q >= 8 { u64::MAX } else { (1 << (8 * q)) - 1 };
+            for length in [0, 1, 0x1234, most / 3, most] {
+                // What a 32-bit target cannot hold it cannot be asked.
+                let Ok(length) = usize::try_from(length) else {
+                    continue;
+                };
+                for tag_len in (MIN_TAG..=MAX_TAG).step_by(2) {
+                    for aad in [&[][..], &[7u8][..]] {
+                        let mut a = [0u8; BLOCK];
+                        a[0] = (q - 1) as u8;
+                        a[1..=len].copy_from_slice(nonce);
+                        let mut b = a;
+                        b[0] |= (((tag_len - 2) / 2) << 3) as u8;
+                        b[0] |= if aad.is_empty() { 0 } else { 0x40 };
+                        let bytes = (length as u64).to_be_bytes();
+                        b[BLOCK - q..].copy_from_slice(&bytes[8 - q.min(8)..]);
+
+                        let (a0, b0) =
+                            first_blocks(nonce, aad, length, tag_len);
+                        let at = (len, length, tag_len, aad.len());
+                        assert_eq!(a0.to_le_bytes(), a, "{at:?}");
+                        assert_eq!(b0.to_le_bytes(), b, "{at:?}");
+                        a[BLOCK - 1] = 1;
+                        assert_eq!((a0 | ONE).to_le_bytes(), a, "{at:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn aad_length_forms() {
         assert_eq!(
@@ -703,26 +867,119 @@ pub(crate) mod tests {
         assert_eq!(&sealed, b"a message longer than a block");
     }
 
-    /// One kernel agrees with the portable code, across lengths
-    /// that land either side of block and group boundaries.
+    /// The loop written out adds to the counter's last four bytes
+    /// alone, and makes the keystream of the block after the last as
+    /// it goes. So it must decline a run that would take either past
+    /// the end of those four bytes, touching nothing, and leave it
+    /// to the code that carries; and one that stops just short must
+    /// run, and leave the keystream of the last counter there is.
+    #[cfg(target_arch = "x86_64")]
+    fn the_loop_stops_short_of_the_carry(under: &crate::features::Under) {
+        let ccm = Ccm::<Aes128>::new(under.ctx(), &Key::from([0x52u8; 16]));
+        let Some(native) = &ccm.native else {
+            return;
+        };
+        let cipher = ccm.ctr.cipher();
+        let block = |counter: &[u8; BLOCK]| {
+            let mut out = *counter;
+            cipher.encrypt_one(&mut out);
+            out
+        };
+        let mut counter = [0x17u8; BLOCK];
+        counter[BLOCK - 4..].copy_from_slice(&0xffff_fffeu32.to_be_bytes());
+        let mut ahead = block(&counter);
+        let mut chain = [0x29u8; BLOCK];
+        let plain: [u8; 2 * BLOCK] = core::array::from_fn(|i| i as u8 + 3);
+        let before = (chain, counter, ahead);
+
+        // Two blocks: the second is the last counter there is, and
+        // the one after it would wrap.
+        let mut data = plain;
+        assert!(!native.run(
+            cipher,
+            &mut chain,
+            &mut counter,
+            &mut ahead,
+            &mut data,
+            true
+        ));
+        assert_eq!((chain, counter, ahead), before);
+        assert_eq!(data, plain);
+
+        // One block: it runs, and what it leaves in hand is the
+        // keystream of that last counter.
+        let (first, rest) = data.split_at_mut(BLOCK);
+        assert!(native.run(
+            cipher,
+            &mut chain,
+            &mut counter,
+            &mut ahead,
+            first,
+            true
+        ));
+        let mut want = before.2;
+        xor(&mut want, &plain[..BLOCK]);
+        assert_eq!(first, want);
+        assert_eq!(rest, &plain[BLOCK..]);
+        let mut mac = before.0;
+        xor(&mut mac, &plain[..BLOCK]);
+        assert_eq!(chain, block(&mac));
+        let mut last = before.1;
+        last[BLOCK - 1] = 0xff;
+        assert_eq!(counter, last);
+        assert_eq!(ahead, block(&last));
+    }
+
+    /// One kernel agrees with the portable code, both ways: at every
+    /// length through a few blocks and at some either side of block
+    /// boundaries further on, so that the loop, the part of a block
+    /// after it and the part of a block with no loop before it are
+    /// each met; under every length of nonce; with additional data
+    /// and without; and at the shortest tag and the longest.
     fn kernels_agree(under: &crate::features::Under) {
-        let key = [0x33u8; 16];
-        let reference =
-            { Ccm::<Aes128>::new(Context::portable(), &Key::from(key)) };
+        let key = Key::from([0x33u8; 16]);
+        let reference = { Ccm::<Aes128>::new(Context::portable(), &key) };
+        let ccm = Ccm::<Aes128>::new(under.ctx(), &key);
+        let nonce = counting(0x61, MAX_NONCE);
         let aad = counting(1, 37);
-        for len in [0, 1, 15, 16, 17, 255, 256, 257, 1000] {
+        for len in (0..=80).chain([255, 256, 257, 1000]) {
             let pt = counting(5, len);
-            let mut want = pt.clone();
-            let mut want_tag = [0u8; 16];
-            reference
-                .encrypt(&[1u8; 11], &aad, &mut want, &mut want_tag)
-                .expect("encrypt");
-            let ccm = { Ccm::<Aes128>::new(under.ctx(), &Key::from(key)) };
-            let mut got = pt.clone();
-            let mut tag = [0u8; 16];
-            ccm.encrypt(&[1u8; 11], &aad, &mut got, &mut tag)
-                .expect("encrypt");
-            assert_eq!((got, tag), (want.clone(), want_tag));
+            for nonce in (MIN_NONCE..=MAX_NONCE).map(|n| &nonce[..n]) {
+                for aad in [&[][..], &aad[..]] {
+                    for tag_len in [MIN_TAG, MAX_TAG] {
+                        let at = (len, nonce.len(), aad.len(), tag_len);
+                        let mut want = pt.clone();
+                        let mut want_tag = [0u8; MAX_TAG];
+                        let want_tag = &mut want_tag[..tag_len];
+                        reference
+                            .encrypt(nonce, aad, &mut want, want_tag)
+                            .expect("encrypt");
+
+                        let mut got = pt.clone();
+                        let mut tag = [0u8; MAX_TAG];
+                        let tag = &mut tag[..tag_len];
+                        ccm.encrypt(nonce, aad, &mut got, tag)
+                            .expect("encrypt");
+                        assert_eq!(got, want, "ciphertext, {at:?}");
+                        assert_eq!(tag, want_tag, "tag, {at:?}");
+
+                        ccm.decrypt(nonce, aad, &mut got, tag)
+                            .unwrap_or_else(|e| panic!("{at:?}: {e:?}"));
+                        assert_eq!(got, pt, "plaintext, {at:?}");
+
+                        // A tag wrong in its last bit is refused,
+                        // and nothing of the message is left.
+                        tag[tag_len - 1] ^= 1;
+                        let mut refused = want;
+                        assert_eq!(
+                            ccm.decrypt(nonce, aad, &mut refused, tag),
+                            Err(Error::AuthenticationFailed),
+                            "{at:?}"
+                        );
+                        assert!(refused.iter().all(|&b| b == 0), "{at:?}");
+                    }
+                }
+            }
         }
     }
 }
