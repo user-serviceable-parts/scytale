@@ -41,11 +41,15 @@
 //! # }
 //! ```
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-// The loop written out for this processor. Only one architecture
-// has one so far.
+// The loop written out for this processor, on the architectures
+// that have one.
+#[cfg(target_arch = "aarch64")]
+use self::aarch64 as native;
 #[cfg(target_arch = "x86_64")]
 use self::x86_64 as native;
 
@@ -73,15 +77,15 @@ const PROFILES: [Features; KERNELS.len()] = features::profiles_of(KERNELS);
 /// and the list then has the portable row alone anyway, so `C` goes
 /// unread there.
 #[cfg_attr(
-    not(target_arch = "x86_64"),
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
     allow(clippy::extra_unused_type_parameters)
 )]
 fn readable<C: BlockCipher>() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         native::keys::<C>().is_some()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         true
     }
@@ -99,7 +103,7 @@ fn profiles<C: BlockCipher>() -> &'static [Features] {
 
 /// What does the work, settled when the mode is built.
 enum Engine<C: BlockCipher> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Native(native::Engine<C>),
     /// What the other arm is written for. On an architecture with no
     /// such arm nothing here names `C`, and the parameter would
@@ -112,7 +116,7 @@ enum Engine<C: BlockCipher> {
 impl<C: BlockCipher> Clone for Engine<C> {
     fn clone(&self) -> Self {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(engine) => Engine::Native(engine.clone()),
             Engine::Generic(_) => Engine::Generic(core::marker::PhantomData),
         }
@@ -138,9 +142,9 @@ impl<C: BlockCipher> Engine<C> {
             Kernel::Portable => {
                 Some(Engine::Generic(core::marker::PhantomData))
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             hardware => native::Engine::of(hardware).map(Engine::Native),
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -151,10 +155,13 @@ impl<C: BlockCipher> Engine<C> {
     /// one of the caller's own, or one chosen from another context,
     /// can be on code whose schedule the loop cannot load, and the
     /// engine must then not be the one that tries.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     fn over(self, cipher: &C) -> Self {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(_)
                 if !native::keys::<C>()
                     .is_some_and(|keys| keys(cipher).is_some()) =>
@@ -169,7 +176,7 @@ impl<C: BlockCipher> Engine<C> {
     #[cfg(test)]
     fn kernel(&self) -> Kernel {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Engine::Native(engine) => engine.kernel(),
             Engine::Generic(_) => Kernel::Portable,
         }
@@ -263,7 +270,10 @@ impl<C: BlockCipher> Ofb<C> {
 pub struct Stream<'a, C: BlockCipher> {
     cipher: &'a C,
     /// Read only where there is a loop written out to reach.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     engine: &'a Engine<C>,
     /// Holds the current keystream block, which is also the input for
     /// the next one, since in OFB they are the same value.
@@ -284,7 +294,7 @@ impl<C: BlockCipher> Stream<'_, C> {
         // keystream block is spent. It gets a copy of the register,
         // not a pointer into `self`: that pointer would pin the whole
         // state to memory, on the portable path too.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let (Engine::Native(engine), Ok(mut register), true) = (
             self.engine,
             <[u8; 16]>::try_from(self.register.as_ref()),
