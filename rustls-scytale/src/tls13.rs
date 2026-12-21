@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 
 use rustls::ConnectionTrafficSecrets;
 use rustls::Error;
-use rustls::Tls13CipherSuite;
 use rustls::crypto::CipherSuite;
 use rustls::crypto::CipherSuiteCommon;
 use rustls::crypto::cipher::{
@@ -15,7 +14,9 @@ use rustls::crypto::cipher::{
     make_tls13_aad,
 };
 use rustls::enums::ContentType;
+use rustls::server::{CipherSuiteSelector, PreferServerOrder};
 use rustls::version::TLS13_VERSION;
+use rustls::{Tls12CipherSuite, Tls13CipherSuite};
 
 use crate::aead::{Algorithm, SealingKey};
 use crate::{hash, hkdf, quic, record};
@@ -103,6 +104,50 @@ pub static TLS13_AES_128_CCM_8_SHA256: &Tls13CipherSuite = &Tls13CipherSuite {
     aead_alg: &Aead(Algorithm::Aes128Ccm8),
     quic: None,
 };
+
+/// A server's choice of cipher suite: the server's order, as
+/// rustls's `PreferServerOrder`, and never TLS13_AES_128_GCM_SHA256.
+///
+/// [`CNSA2_PROVIDER`](crate::CNSA2_PROVIDER) and
+/// [`CNSA_PROVIDER`](crate::CNSA_PROVIDER) list that suite because
+/// rustls will not run QUIC without it, and a server that lists a
+/// suite may be asked for it. With this selector it answers a client
+/// that offers nothing else with a `handshake_failure` alert. QUIC is
+/// unaffected: its first packets are not protected with the suite
+/// that is negotiated.
+///
+/// ```
+/// # fn configure(mut config: rustls::ServerConfig) -> rustls::ServerConfig {
+/// config.cipher_suite_selector =
+///     &rustls_scytale::ServerOrderWithoutTls13Aes128Gcm;
+/// # config
+/// # }
+/// ```
+///
+/// TLS 1.2 suites are chosen in the server's order, none left out.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServerOrderWithoutTls13Aes128Gcm;
+
+impl CipherSuiteSelector for ServerOrderWithoutTls13Aes128Gcm {
+    fn select_tls12_cipher_suite(
+        &self,
+        client: &mut dyn Iterator<Item = &'static Tls12CipherSuite>,
+        server: &[&'static Tls12CipherSuite],
+    ) -> Option<&'static Tls12CipherSuite> {
+        PreferServerOrder.select_tls12_cipher_suite(client, server)
+    }
+
+    fn select_tls13_cipher_suite(
+        &self,
+        client: &mut dyn Iterator<Item = &'static Tls13CipherSuite>,
+        server: &[&'static Tls13CipherSuite],
+    ) -> Option<&'static Tls13CipherSuite> {
+        let mut allowed = client.filter(|suite| {
+            suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256
+        });
+        PreferServerOrder.select_tls13_cipher_suite(&mut allowed, server)
+    }
+}
 
 struct Aead(Algorithm);
 
@@ -219,5 +264,72 @@ impl RecordDecrypter for Protection {
         // Strips the padding, reads the real type, and checks the
         // record's size.
         msg.into_tls13_unpadded_record()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The selector follows the server's order, whatever the
+    /// client's, and never takes AES-128-GCM-SHA256: not when the
+    /// server lists it first, and not when the client offers nothing
+    /// else.
+    #[test]
+    fn selector_never_takes_aes_128_gcm() {
+        fn select(
+            client: &[&'static Tls13CipherSuite],
+            server: &[&'static Tls13CipherSuite],
+        ) -> Option<CipherSuite> {
+            ServerOrderWithoutTls13Aes128Gcm
+                .select_tls13_cipher_suite(&mut client.iter().copied(), server)
+                .map(|suite| suite.common.suite)
+        }
+        let (aes128, aes256, chacha) = (
+            TLS13_AES_128_GCM_SHA256,
+            TLS13_AES_256_GCM_SHA384,
+            TLS13_CHACHA20_POLY1305_SHA256,
+        );
+        let server = [aes256, aes128, chacha];
+        assert_eq!(
+            select(&[aes128, chacha, aes256], &server),
+            Some(CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_eq!(
+            select(&[aes128, chacha], &server),
+            Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        );
+        assert_eq!(select(&[aes128], &server), None);
+        assert_eq!(select(&[], &server), None);
+        assert_eq!(
+            select(&[aes128, aes256], &[aes128, aes256]),
+            Some(CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+    }
+
+    /// TLS 1.2 is the server's order and nothing more: its
+    /// AES-128-GCM suites are not this selector's business.
+    #[test]
+    fn selector_follows_server_order_in_tls12() {
+        use crate::tls12::{
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 as AES128,
+            TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 as AES256,
+        };
+        fn select(
+            client: &[&'static Tls12CipherSuite],
+            server: &[&'static Tls12CipherSuite],
+        ) -> Option<CipherSuite> {
+            ServerOrderWithoutTls13Aes128Gcm
+                .select_tls12_cipher_suite(&mut client.iter().copied(), server)
+                .map(|suite| suite.common.suite)
+        }
+        assert_eq!(
+            select(&[AES128, AES256], &[AES256, AES128]),
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+        );
+        assert_eq!(
+            select(&[AES128], &[AES256, AES128]),
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+        );
     }
 }

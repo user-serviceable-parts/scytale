@@ -1,6 +1,6 @@
 //! Fetches a page over TLS with this provider, and says what was
 //! negotiated: by default TLS 1.3 under ML-KEM-1024 against a server
-//! that has it, and under X25519MLKEM768 against most others.
+//! that has it, and under whichever group another server asks for.
 //!
 //! ```text
 //! cargo run -p rustls-scytale --example client -- www.rust-lang.org

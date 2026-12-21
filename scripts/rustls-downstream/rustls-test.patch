@@ -1,30 +1,25 @@
 diff --git a/bogo/Cargo.toml b/bogo/Cargo.toml
-index ed6312a..edaa7ca 100644
+index b7c3a10..88767dd 100644
 --- a/bogo/Cargo.toml
 +++ b/bogo/Cargo.toml
-@@ -10,6 +10,7 @@ nix = { version = "0.31", default-features = false, features = ["signal"] }
+@@ -9,6 +9,7 @@ base64 = { workspace = true }
+ nix = { version = "0.32", default-features = false, features = ["signal"] }
  rustls = { path = "../rustls" }
  rustls-aws-lc-rs = { path = "../rustls-aws-lc-rs" }
- rustls-ring = { path = "../rustls-ring" }
 +rustls-scytale = { path = "../../../../rustls-scytale" }
  tracing-subscriber = { workspace = true }
  webpki = { workspace = true }
  
 diff --git a/bogo/config.json.in b/bogo/config.json.in
-index 704fa94..b686445 100644
+index 2fe5993..be0518b 100644
 --- a/bogo/config.json.in
 +++ b/bogo/config.json.in
-@@ -139,7 +139,7 @@
+@@ -141,13 +141,17 @@
      "TLS-ECH-GREASE-Client-TLS12-RejectRetryConfigs": "we disable TLS1.2 w/ ECH",
      "TLS-ECH-Server*": "ECH server support NYI",
  #endif
--#if defined(AWS_LC_RS)
-+#if defined(AWS_LC_RS) || defined(SCYTALE)
-     "MLKEMKeyShareIncludedSecond-MLKEM1024": "we only include a share for the first configured group",
-     "MLKEMKeyShareIncludedThird-MLKEM1024": "we only include a share for the first configured group",
-     "MultiplePQGroups-MLKEM1024": "we only include a share for the first configured group",
-@@ -147,10 +147,14 @@
- #else
+-#if !defined(AWS_LC_RS)
++#if !defined(AWS_LC_RS) && !defined(SCYTALE)
      "*MLKEM*": "not implemented",
  #endif
 -#ifndef AWS_LC_RS
@@ -37,13 +32,13 @@ index 704fa94..b686445 100644
 +    "UnnecessaryHelloRetryRequest-TLS13": "rustls-scytale's first hello has no X25519 share, so this retry is a necessary one",
 +#endif
  
- #ifdef RING
-     "*-ECDSA_P521_SHA512-*": "no p521 signatures/verification",
+ #if defined(AWS_LC_RS) && defined(FIPS)
+     "Compliance-fips-202205-TLS-Client-ECDSA_P521_SHA512": "fips approved in aws-lc-rs",
 diff --git a/bogo/runme b/bogo/runme
-index 8afbb2a..1385e90 100755
+index f5968c9..faffc0d 100755
 --- a/bogo/runme
 +++ b/bogo/runme
-@@ -19,10 +19,14 @@ case ${BOGO_SHIM_PROVIDER:-aws-lc-rs} in
+@@ -15,10 +15,14 @@ case ${BOGO_SHIM_PROVIDER:-aws-lc-rs} in
        cpp -P -DAWS_LC_RS -DFIPS config.json.in > config.json
        cargo run --features fips -- -print-rustls-provider
        ;;
@@ -54,34 +49,72 @@ index 8afbb2a..1385e90 100755
    existing)
        ;;
    *)
--      echo "unsupported BOGO_SHIM_PROVIDER: supported are (ring|aws-lc-rs|aws-lc-rs-fips|post-quantum|existing)"
-+      echo "unsupported BOGO_SHIM_PROVIDER: supported are (ring|aws-lc-rs|aws-lc-rs-fips|scytale|post-quantum|existing)"
+-      echo "unsupported BOGO_SHIM_PROVIDER: supported are (aws-lc-rs|aws-lc-rs-fips|post-quantum|existing)"
++      echo "unsupported BOGO_SHIM_PROVIDER: supported are (aws-lc-rs|aws-lc-rs-fips|scytale|post-quantum|existing)"
        exit 1
        ;;
  esac
 diff --git a/bogo/src/client.rs b/bogo/src/client.rs
-index d2abe22..bc73b0d 100644
+index 4e27136..c257054 100644
 --- a/bogo/src/client.rs
 +++ b/bogo/src/client.rs
-@@ -23,7 +23,7 @@ use rustls::{ClientConfig, DistinguishedName, Error};
+@@ -5,11 +5,12 @@ use std::sync::Arc;
+ 
+ use rustls::client::danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier};
+ use rustls::client::{
+-    self, ClientSessionKey, CredentialRequest, EchConfig, EchGreaseConfig, EchMode, Resumption,
+-    Tls12Resumption, Tls13Session, WebPkiServerVerifier,
++    self, ClientSessionKey, CredentialRequest, EchConfig, EchGreaseConfig, EchMode,
++    KeyShareSelection, KeyShareSelector, Resumption, Tls12Resumption, Tls13Session,
++    WebPkiServerVerifier,
+ };
+ use rustls::crypto::hpke::HpkePublicKey;
+-use rustls::crypto::kx::NamedGroup;
++use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
+ use rustls::crypto::{CryptoProvider, SelectedCredential, SignatureScheme, VerifiedIdentity};
+ use rustls::enums::{ApplicationProtocol, CertificateType};
+ use rustls::error::{ApiMisuse, CertificateError, EncryptedClientHelloError};
+@@ -20,10 +21,25 @@ use rustls::{ClientConfig, Error};
  use super::compress::{CompressionAlgs, ExpandingAlgorithm, RandomAlgorithm, ShrinkingAlgorithm};
  use super::opts::Options;
  use super::{
--    ALL_HPKE_SUITES, Credential, GREASE_25519_PUBKEY, GREASE_HPKE_SUITE, KeyLogMemo,
-+    Credential, GREASE_25519_PUBKEY, KeyLogMemo,
-     load_root_certs, lookup_scheme, quit,
+-    ALL_HPKE_SUITES, CredentialChoice, GREASE_25519_PUBKEY, GREASE_HPKE_SUITE, KeyLogMemo,
+-    LoadedCredential, certificate_types, check_raw_public_key, load_root_certs, quit,
++    CredentialChoice, GREASE_25519_PUBKEY, KeyLogMemo, LoadedCredential, certificate_types,
++    check_raw_public_key, load_root_certs, quit,
  };
  
-@@ -41,7 +41,7 @@ pub(crate) fn config(opts: &Options, key_log: &Arc<KeyLogMemo>) -> Arc<ClientCon
++/// A share for the most preferred group, or for the one a server
++/// chose before, and no other.
++#[derive(Debug)]
++struct FirstGroupOnly;
++
++impl KeyShareSelector for FirstGroupOnly {
++    fn select_key_shares(
++        &self,
++        hint: Option<usize>,
++        _supported: &[&'static dyn SupportedKxGroup],
++    ) -> KeyShareSelection {
++        KeyShareSelection::new().with(hint.unwrap_or(0))
++    }
++}
++
+ pub(crate) fn config(
+     opts: &Options,
+     key_log: &Arc<KeyLogMemo>,
+@@ -42,7 +58,10 @@ pub(crate) fn config(
          );
  
          if let Some(ech_config_list) = &opts.ech_config_list {
 -            let ech_mode = match EchConfig::new(ech_config_list.clone(), ALL_HPKE_SUITES) {
-+            let ech_mode = match EchConfig::new(ech_config_list.clone(), opts.selected_provider.hpke_suites()) {
++            let ech_mode = match EchConfig::new(
++                ech_config_list.clone(),
++                opts.selected_provider.hpke_suites(),
++            ) {
                  Ok(ech_config) => EchMode::from(ech_config),
                  Err(Error::InvalidEncryptedClientHello(
                      EncryptedClientHelloError::NoCompatibleConfig,
-@@ -55,7 +55,7 @@ pub(crate) fn config(opts: &Options, key_log: &Arc<KeyLogMemo>) -> Arc<ClientCon
+@@ -56,7 +75,7 @@ pub(crate) fn config(
              quit(":UNUSABLE_ECH_CONFIG_LIST:");
          } else if opts.enable_ech_grease {
              let ech_mode = EchMode::Grease(EchGreaseConfig::new(
@@ -90,19 +123,35 @@ index d2abe22..bc73b0d 100644
                  HpkePublicKey(GREASE_25519_PUBKEY.to_vec()),
              ));
  
+@@ -134,6 +153,14 @@ pub(crate) fn config(
+         true => Tls12Resumption::SessionIdOrTickets,
+         false => Tls12Resumption::SessionIdOnly,
+     });
++    // With rustls-scytale's own groups, the first group's share only:
++    // rustls's selector adds a P-384 share to it, and the runner's
++    // retry tests ask for P-384, expecting no share for it yet. Where
++    // the runner names the groups it expects the shares rustls's
++    // selector sends, so that one is left in place.
++    if opts.selected_provider == super::SelectedProvider::Scytale && opts.groups.is_none() {
++        cfg.kx_selector = &FirstGroupOnly;
++    }
+     cfg.enable_sni = opts.use_sni;
+     cfg.max_fragment_size = opts.max_fragment;
+     cfg.require_ems = opts.require_ems;
 diff --git a/bogo/src/main.rs b/bogo/src/main.rs
-index b397d92..bbe8235 100644
+index f18e172..fa2543a 100644
 --- a/bogo/src/main.rs
 +++ b/bogo/src/main.rs
-@@ -364,7 +364,16 @@ fn exec(
+@@ -370,7 +370,17 @@ fn exec(
              && !sess.is_handshaking()
              && count == 0
          {
 -            assert_eq!(sess.handshake_kind().unwrap(), HandshakeKind::Full);
-+            // rustls-scytale's first shares are post-quantum, so a
-+            // server that wants a curve asks for it.
-+            let retried = matches!(opts.selected_provider, SelectedProvider::Scytale)
++            // The shim's one share for rustls-scytale is
++            // ML-KEM-1024's, so a server that wants a curve asks for it.
++            let retried = opts.selected_provider == SelectedProvider::Scytale
 +                && opts.side == Side::Client
++                && opts.groups.is_none()
 +                && sess.protocol_version() == Some(ProtocolVersion::TLSv1_3);
 +            let kind = match retried {
 +                true => HandshakeKind::FullWithHelloRetryRequest,
@@ -112,18 +161,18 @@ index b397d92..bbe8235 100644
              assert_eq!(
                  sess.negotiated_key_exchange_group()
                      .expect("no kx with -on-initial-expect-curve-id")
-@@ -635,6 +644,7 @@ enum SelectedProvider {
+@@ -868,6 +878,7 @@ enum SelectedProvider {
+     AwsLcRs,
      #[cfg_attr(not(feature = "fips"), allow(dead_code))]
      AwsLcRsFips,
-     Ring,
 +    Scytale,
  }
  
  impl SelectedProvider {
-@@ -655,15 +665,37 @@ impl SelectedProvider {
+@@ -886,12 +897,34 @@ impl SelectedProvider {
+                     ..rustls_aws_lc_rs::DEFAULT_PROVIDER
+                 }
              }
- 
-             Self::Ring => rustls_ring::DEFAULT_PROVIDER,
 +
 +            // Every suite and group, as for aws-lc-rs above.
 +            Self::Scytale => CryptoProvider {
@@ -139,9 +188,8 @@ index b397d92..bbe8235 100644
          match *self {
 -            Self::AwsLcRs | Self::AwsLcRsFips => true,
 +            Self::AwsLcRs | Self::AwsLcRsFips | Self::Scytale => true,
-             Self::Ring => false,
-         }
-     }
++        }
++    }
 +
 +    fn hpke_suites(&self) -> &'static [&'static dyn Hpke] {
 +        match *self {
@@ -154,25 +202,23 @@ index b397d92..bbe8235 100644
 +        match *self {
 +            Self::Scytale => rustls_scytale::hpke::DH_KEM_X25519_HKDF_SHA256_AES_128,
 +            _ => GREASE_HPKE_SUITE,
-+        }
-+    }
+         }
+     }
  }
- 
- // aws-lc-rs signature algorithms, with ML-DSA disabled
 diff --git a/bogo/src/opts.rs b/bogo/src/opts.rs
-index 7531198..5222aa8 100644
+index 22d924d..5269635 100644
 --- a/bogo/src/opts.rs
 +++ b/bogo/src/opts.rs
-@@ -102,6 +102,7 @@ impl Options {
+@@ -106,6 +106,7 @@ impl Options {
+             None | Some("aws-lc-rs") => SelectedProvider::AwsLcRs,
              #[cfg(feature = "fips")]
              Some("aws-lc-rs-fips") => SelectedProvider::AwsLcRsFips,
-             Some("ring") => SelectedProvider::Ring,
 +            Some("scytale") => SelectedProvider::Scytale,
              Some(other) => panic!("unrecognized value for BOGO_SHIM_PROVIDER: {other:?}"),
          };
  
-@@ -245,7 +246,10 @@ impl Options {
-             ) = self.verify_prefs
+@@ -258,7 +259,10 @@ impl Options {
+         ) = self.verify_prefs
          {
              // ML-DSA is disabled by default, enable for preferred verification scheme
 -            provider.signature_verification_algorithms = rustls_aws_lc_rs::SUPPORTED_SIG_ALGS;
@@ -183,66 +229,51 @@ index 7531198..5222aa8 100644
          }
  
          if let Some(groups) = &self.groups {
-@@ -253,6 +257,14 @@ impl Options {
-                 .kx_groups
-                 .to_mut()
-                 .retain(|kxg| groups.contains(&kxg.name()));
-+            // -curves is in order of preference, and rustls-scytale's
-+            // own order is not the runner's: P-384 before X25519.
-+            if matches!(self.selected_provider, SelectedProvider::Scytale) {
-+                provider
-+                    .kx_groups
-+                    .to_mut()
-+                    .sort_by_key(|kxg| groups.iter().position(|g| *g == kxg.name()));
-+            }
-         }
- 
-         match (self.tls12_supported(), self.tls13_supported()) {
 diff --git a/rustls-bench/Cargo.toml b/rustls-bench/Cargo.toml
-index f21627e..d84b612 100644
+index f9e67e5..2bb403e 100644
 --- a/rustls-bench/Cargo.toml
 +++ b/rustls-bench/Cargo.toml
 @@ -9,6 +9,7 @@ clap = { workspace = true }
  rustls = { path = "../rustls" }
  rustls-aws-lc-rs = { path = "../rustls-aws-lc-rs", optional = true }
- rustls-ring = { path = "../rustls-ring", optional = true }
-+rustls-scytale = { path = "../../../../rustls-scytale", optional = true }
  rustls-graviola = { workspace = true, optional = true }
++rustls-scytale = { path = "../../../../rustls-scytale", optional = true }
  rustls-test = { workspace = true, default-features = false }
  
-@@ -18,6 +19,7 @@ aws-lc-rs = ["rustls-aws-lc-rs"]
+ [features]
+@@ -16,6 +17,7 @@ default = []
+ aws-lc-rs = ["rustls-aws-lc-rs"]
  fips = ["rustls-aws-lc-rs/fips", "aws-lc-rs"]
  graviola = ["dep:rustls-graviola"]
- ring = ["dep:rustls-ring"]
 +scytale = ["dep:rustls-scytale"]
  
  [target.'cfg(not(target_env = "msvc"))'.dependencies]
  tikv-jemallocator = { workspace = true }
 diff --git a/rustls-bench/src/main.rs b/rustls-bench/src/main.rs
-index 6d8d64f..27e3e4b 100644
+index bc778b1..de7fb65 100644
 --- a/rustls-bench/src/main.rs
 +++ b/rustls-bench/src/main.rs
-@@ -881,6 +881,8 @@ enum Provider {
+@@ -1207,6 +1207,8 @@ enum Provider {
+     AwsLcRsFips,
+     #[cfg(feature = "graviola")]
      Graviola,
-     #[cfg(feature = "ring")]
-     Ring,
 +    #[cfg(feature = "scytale")]
 +    Scytale,
      #[value(skip)]
      _None, // prevents this enum being uninhabited when built with no features
  }
-@@ -896,6 +898,8 @@ impl Provider {
+@@ -1220,6 +1222,8 @@ impl Provider {
+             Self::AwsLcRsFips => rustls_aws_lc_rs::DEFAULT_FIPS_PROVIDER,
+             #[cfg(feature = "graviola")]
              Self::Graviola => rustls_graviola::default_provider(),
-             #[cfg(feature = "ring")]
-             Self::Ring => rustls_ring::DEFAULT_PROVIDER,
 +            #[cfg(feature = "scytale")]
 +            Self::Scytale => rustls_scytale::DEFAULT_PROVIDER,
              Self::_None => unreachable!(),
          }
      }
-@@ -944,6 +948,9 @@ impl Provider {
-         #[cfg(feature = "ring")]
-         available.push(Self::Ring);
+@@ -1265,6 +1269,9 @@ impl Provider {
+         #[cfg(feature = "graviola")]
+         available.push(Self::Graviola);
  
 +        #[cfg(feature = "scytale")]
 +        available.push(Self::Scytale);
@@ -251,93 +282,102 @@ index 6d8d64f..27e3e4b 100644
              [] => panic!("no providers available in this build"),
              [one] => one,
 diff --git a/rustls-provider-test/Cargo.toml b/rustls-provider-test/Cargo.toml
-index 493b1d8..f54c8d7 100644
+index 745d9bb..a1e8481 100644
 --- a/rustls-provider-test/Cargo.toml
 +++ b/rustls-provider-test/Cargo.toml
-@@ -10,6 +10,7 @@ publish = false
- hex = "0.4"
- rustls = { version = "0.24.0-dev.3", features = ["tracing"], path = "../rustls" }
+@@ -14,6 +14,7 @@ serde_json = { workspace = true }
+ 
+ [dev-dependencies]
  rustls-aws-lc-rs = { path = "../rustls-aws-lc-rs" }
 +rustls-scytale = { path = "../../../../rustls-scytale" }
- serde = { version = "1", features = ["derive"] }
- serde_json = "1"
  
-diff --git a/rustls-provider-test/tests/hpke.rs b/rustls-provider-test/tests/hpke.rs
-index 4e32925..724f1dc 100644
---- a/rustls-provider-test/tests/hpke.rs
-+++ b/rustls-provider-test/tests/hpke.rs
-@@ -38,6 +38,29 @@ fn check_test_vectors() {
-     }
+ [lints]
+ workspace = true
+diff --git a/rustls-provider-test/tests/interop.rs b/rustls-provider-test/tests/interop.rs
+index 90034e1..404651c 100644
+--- a/rustls-provider-test/tests/interop.rs
++++ b/rustls-provider-test/tests/interop.rs
+@@ -8,6 +8,65 @@ fn aws_lc_rs_against_itself() {
+     );
  }
  
-+/// Every suite rustls-scytale has, P-384 and SHA-384 included, which
-+/// the vectors above do not cover: each provider's keys, sealed by
-+/// one and opened by the other.
++/// Everything rustls-scytale has, the suites and groups that are in
++/// no default list included, against aws-lc-rs: the known answers,
++/// and each provider's output read by the other.
 +#[test]
-+fn scytale_and_aws_lc_rs_agree() {
-+    let mut checked = 0;
-+    for ours in rustls_scytale::hpke::ALL_SUPPORTED_SUITES {
-+        let Some(theirs) =
-+            TestVector::lookup_suite(ours.suite(), rustls_aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)
-+        else {
-+            continue;
-+        };
-+        for (keys, sealer, opener) in [(*ours, *ours, theirs), (theirs, theirs, *ours), (*ours, theirs, *ours), (theirs, *ours, theirs)] {
-+            let (public, secret) = keys.generate_key_pair().unwrap();
-+            let (enc, ct) = sealer.seal(b"info", b"aad", b"message", &public).unwrap();
-+            let pt = opener.open(&enc, b"info", b"aad", &ct, &secret).unwrap();
-+            assert_eq!(pt, b"message", "{:?}", ours.suite());
-+        }
-+        checked += 1;
-+    }
-+    assert_eq!(checked, 12);
++fn scytale_against_aws_lc_rs() {
++    against(&scytale_with_everything(), &aws_lc_rs_with_everything());
 +}
 +
- #[derive(Deserialize, Debug)]
- struct TestVector {
-     mode: u8,
-@@ -75,11 +98,20 @@ impl TestVector {
-             return None;
-         }
- 
--        match Self::lookup_suite(self.suite(), rustls_aws_lc_rs::hpke::ALL_SUPPORTED_SUITES) {
--            // aws-lc-rs supported the suite, test against itself
--            Some(aws_suite) => Some(vec![(aws_suite, aws_suite)]),
-+        let aws = Self::lookup_suite(self.suite(), rustls_aws_lc_rs::hpke::ALL_SUPPORTED_SUITES);
-+        let scytale = Self::lookup_suite(self.suite(), rustls_scytale::hpke::ALL_SUPPORTED_SUITES);
-+        match (aws, scytale) {
-+            // Each against itself, and each against the other.
-+            (Some(aws), Some(scytale)) => Some(vec![
-+                (aws, aws),
-+                (scytale, scytale),
-+                (aws, scytale),
-+                (scytale, aws),
-+            ]),
-+            (Some(aws_suite), None) => Some(vec![(aws_suite, aws_suite)]),
-+            (None, Some(scytale)) => Some(vec![(scytale, scytale)]),
-             // Neither provider supported the suite - nothing to do.
--            None => None,
-+            (None, None) => None,
-         }
-     }
- 
++#[test]
++fn scytale_against_itself() {
++    against(&scytale_with_everything(), &scytale_with_everything());
++}
++
++/// The provider held to CNSA is made of the same parts, but its key
++/// loader and its verification algorithms are its own.
++#[test]
++fn scytale_cnsa_against_aws_lc_rs() {
++    for provider in [
++        rustls_scytale::CNSA_PROVIDER,
++        rustls_scytale::CNSA2_PROVIDER,
++    ] {
++        against(&provider, &aws_lc_rs_with_everything());
++    }
++}
++
++/// HPKE is no part of a `CryptoProvider`, so it is tested by itself:
++/// every suite rustls-scytale has, against the vectors and against
++/// aws-lc-rs both ways.
++#[test]
++fn scytale_hpke_against_aws_lc_rs() {
++    let mut report = rustls_provider_test::Report::default();
++    match report.test_hpke(
++        rustls_scytale::hpke::ALL_SUPPORTED_SUITES,
++        rustls_aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
++    ) {
++        Ok(()) => std::println!("{report}"),
++        Err(err) => panic!("{err}"),
++    }
++    assert!(report.everything_was_tested(), "{report}");
++}
++
++/// The CCM suites are listed and reported as untested: aws-lc-rs has
++/// none to read them, which `scripts/test-openssl-interop` is for.
++fn scytale_with_everything() -> CryptoProvider {
++    CryptoProvider {
++        kx_groups: rustls_scytale::ALL_KX_GROUPS.into(),
++        tls13_cipher_suites: rustls_scytale::ALL_TLS13_CIPHER_SUITES.into(),
++        tls12_cipher_suites: rustls_scytale::ALL_TLS12_CIPHER_SUITES.into(),
++        ..rustls_scytale::DEFAULT_PROVIDER
++    }
++}
++
++fn aws_lc_rs_with_everything() -> CryptoProvider {
++    CryptoProvider {
++        kx_groups: rustls_aws_lc_rs::ALL_KX_GROUPS.into(),
++        ..rustls_aws_lc_rs::DEFAULT_PROVIDER
++    }
++}
++
+ fn against(under_test: &CryptoProvider, reference: &CryptoProvider) {
+     match rustls_provider_test::test(under_test, reference) {
+         Ok(report) => std::println!("{report}"),
 diff --git a/rustls-test/Cargo.toml b/rustls-test/Cargo.toml
-index e5ff483..1d43892 100644
+index 8ff3b3d..983adb4 100644
 --- a/rustls-test/Cargo.toml
 +++ b/rustls-test/Cargo.toml
-@@ -5,24 +5,28 @@ edition.workspace = true
+@@ -5,21 +5,25 @@ edition.workspace = true
  publish = false
  
  [features]
--default = ["brotli", "ring", "tracing", "zlib"]
-+default = ["aws-lc-rs", "brotli", "ring", "tracing", "zlib"]
+-default = ["brotli", "tracing", "zlib"]
++default = ["aws-lc-rs", "brotli", "tracing", "zlib"]
 +# Optional so the test suite can run with another provider alone.
 +aws-lc-rs = ["dep:rustls-aws-lc-rs"]
  brotli = ["rustls/brotli"]
 -fips = ["rustls-aws-lc-rs/fips"]
 +fips = ["aws-lc-rs", "rustls-aws-lc-rs/fips"]
- # Optional so the test suite can run on targets unsupported by ring, such as i586.
- ring = ["dep:rustls-ring"]
 +scytale = ["dep:rustls-scytale"]
  tracing = ["rustls/tracing", "rustls-util/tracing"]
  zlib = ["rustls/zlib"]
@@ -345,7 +385,6 @@ index e5ff483..1d43892 100644
  [dependencies]
  rustls = { path = "../rustls", default-features = false, features = ["std", "webpki"] }
 +rustls-aws-lc-rs = { path = "../rustls-aws-lc-rs", features = ["std"], optional = true }
- rustls-ring = { path = "../rustls-ring", optional = true }
 +rustls-scytale = { path = "../../../../rustls-scytale", optional = true }
  tracing = { workspace = true, features = ["std"] }
  
@@ -358,27 +397,24 @@ index e5ff483..1d43892 100644
  x509-parser = { workspace = true }
  webpki = { workspace = true }
 diff --git a/rustls-test/src/lib.rs b/rustls-test/src/lib.rs
-index 748c810..170cf09 100644
+index dfd8a19..a023108 100644
 --- a/rustls-test/src/lib.rs
 +++ b/rustls-test/src/lib.rs
-@@ -2219,6 +2219,39 @@ pub mod macros {
+@@ -2213,12 +2213,39 @@ pub mod macros {
                  true
              }
-             #[allow(dead_code)]
+ 
++            #[allow(dead_code)]
 +            const fn provider_is_scytale() -> bool {
 +                false
 +            }
-+            #[allow(dead_code)]
-+            const fn provider_is_fips() -> bool {
-+                false
-+            }
-+            #[allow(dead_code)]
-+            const ALL_VERSIONS: [rustls::crypto::CryptoProvider; 2] = [
-+                provider::DEFAULT_TLS12_PROVIDER,
-+                provider::DEFAULT_TLS13_PROVIDER,
-+            ];
-+        };
-+    }
++
+             #[allow(dead_code)]
+             const fn provider_is_fips() -> bool {
+                 cfg!(feature = "fips")
+             }
+         };
+     }
 +
 +    #[macro_export]
 +    macro_rules! provider_scytale {
@@ -389,42 +425,33 @@ index 748c810..170cf09 100644
 +            const fn provider_is_aws_lc_rs() -> bool {
 +                false
 +            }
-+            #[allow(dead_code)]
-+            const fn provider_is_ring() -> bool {
-+                false
-+            }
++
 +            #[allow(dead_code)]
 +            const fn provider_is_scytale() -> bool {
 +                true
 +            }
++
 +            #[allow(dead_code)]
-             const fn provider_is_fips() -> bool {
-                 false
-             }
-@@ -2239,6 +2272,10 @@ pub mod macros {
-                 false
-             }
-             #[allow(dead_code)]
-+            const fn provider_is_scytale() -> bool {
++            const fn provider_is_fips() -> bool {
 +                false
 +            }
-+            #[allow(dead_code)]
-             const fn provider_is_fips() -> bool {
-                 cfg!(feature = "fips")
-             }
++        };
++    }
+ }
+ 
+ /// Deeply inefficient, test-only TLS encoding helpers
 diff --git a/rustls-test/tests/api.rs b/rustls-test/tests/api.rs
-index 3b8aa8a..03f297f 100644
+index 90e21fb..37378d5 100644
 --- a/rustls-test/tests/api.rs
 +++ b/rustls-test/tests/api.rs
-@@ -35,6 +35,7 @@ mod tests_with_ring {
-     mod tests;
- }
+@@ -1,5 +1,6 @@
+ #![warn(clippy::assertions_on_result_states)]
  
 +#[cfg(feature = "aws-lc-rs")]
  #[path = "."]
  mod tests_with_aws_lc_rs {
      rustls_test::provider_aws_lc_rs!();
-@@ -68,3 +69,38 @@ mod tests_with_aws_lc_rs {
+@@ -33,3 +34,38 @@ mod tests_with_aws_lc_rs {
      #[path = "api/api.rs"]
      mod tests;
  }
@@ -464,14 +491,14 @@ index 3b8aa8a..03f297f 100644
 +    mod tests;
 +}
 diff --git a/rustls-test/tests/api/api.rs b/rustls-test/tests/api/api.rs
-index 052c427..87cb2ad 100644
+index 4e831fe..32ea76c 100644
 --- a/rustls-test/tests/api/api.rs
 +++ b/rustls-test/tests/api/api.rs
-@@ -28,7 +28,11 @@ use rustls::{
+@@ -32,7 +32,11 @@ use rustls::{
      ClientConfig, ClientSide, Connection, HandshakeKind, KeyingMaterialExporter, ServerConfig,
      ServerSide, SliceInput, SupportedCipherSuite, Tcp, VecInput,
  };
-+// ECH needs HPKE, which ring lacks; each other provider uses its own.
++// ECH needs HPKE, and each provider uses its own.
 +#[cfg(not(feature = "scytale"))]
  use rustls_aws_lc_rs::hpke::ALL_SUPPORTED_SUITES;
 +#[cfg(feature = "scytale")]
@@ -479,18 +506,7 @@ index 052c427..87cb2ad 100644
  use rustls_test::{
      Altered, ClientConfigExt, ClientStorage, ClientStorageOp, CountingSubscriber, ErrorFromPeer,
      HandshakeBuffers, KeyType, MockServerVerifier, MultiTest, RawTls, ServerConfigExt,
-@@ -37,7 +41,9 @@ use rustls_test::{
-     server_name, transfer, transfer_altered, unsafe_plaintext_crypto_provider,
- };
- 
--use super::{provider, provider_is_aws_lc_rs, provider_is_fips, provider_is_ring};
-+use super::{
-+    provider, provider_is_aws_lc_rs, provider_is_fips, provider_is_ring, provider_is_scytale,
-+};
- 
- #[test]
- fn alpn() {
-@@ -1081,7 +1087,7 @@ fn test_tls13_exporter_maximum_output_length() {
+@@ -1236,7 +1240,7 @@ fn test_tls13_exporter_maximum_output_length() {
  
      assert_eq!(
          client.negotiated_cipher_suite(),
@@ -499,7 +515,7 @@ index 052c427..87cb2ad 100644
      );
  
      let client_exporter = client.exporter().unwrap();
-@@ -1204,7 +1210,7 @@ fn negotiated_ciphersuite_default() {
+@@ -1359,7 +1363,7 @@ fn negotiated_ciphersuite_default() {
          do_suite_and_kx_test(
              make_client_config(*kt, &provider),
              make_server_config(*kt, &provider),
@@ -508,61 +524,30 @@ index 052c427..87cb2ad 100644
              expected_kx_for_version(ProtocolVersion::TLSv1_3),
              ProtocolVersion::TLSv1_3,
          );
-@@ -1294,8 +1300,26 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
+@@ -1449,7 +1453,21 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
      }
  }
  
 +/// The first TLS 1.3 suite of the default provider: rustls-scytale
 +/// puts CNSA's first.
 +fn default_tls13_suite() -> CipherSuite {
-+    match provider_is_scytale() {
++    match super::provider_is_scytale() {
 +        true => CipherSuite::TLS13_AES_256_GCM_SHA384,
 +        false => CipherSuite::TLS13_AES_128_GCM_SHA256,
 +    }
 +}
 +
  fn expected_kx_for_version(version: ProtocolVersion) -> NamedGroup {
--    match (version, provider_is_aws_lc_rs(), provider_is_fips()) {
 +    // rustls-scytale puts CNSA's groups first: ML-KEM-1024, and
 +    // P-384 where there is no post-quantum group.
-+    if provider_is_scytale() {
-+        return match version {
-+            ProtocolVersion::TLSv1_3 => NamedGroup::MLKEM1024,
-+            _ => NamedGroup::secp384r1,
-+        };
++    if super::provider_is_scytale() && version == ProtocolVersion::TLSv1_3 {
++        return NamedGroup::MLKEM1024;
 +    }
-+    let hybrid_first = provider_is_aws_lc_rs();
-+    match (version, hybrid_first, provider_is_fips()) {
-         (ProtocolVersion::TLSv1_3, true, _) => NamedGroup::X25519MLKEM768,
-         (_, _, true) => NamedGroup::secp256r1,
-         (_, _, _) => NamedGroup::X25519,
-@@ -1378,7 +1402,7 @@ fn test_no_warning_logging_during_successful_sessions() {
-     }
- }
- 
--#[cfg(feature = "ring")]
-+#[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
- #[test]
- fn test_explicit_provider_selection() {
-     let client_config =
-@@ -1875,8 +1899,14 @@ fn tls13_packed_handshake() {
- 
-     // regression test for https://github.com/rustls/rustls/issues/2040
-     // (did not affect the buffered api)
-+    // rustls-scytale's first shares are post-quantum, and the
-+    // transcript answers an X25519 one.
-+    let mut base = provider::DEFAULT_PROVIDER;
-+    if provider_is_scytale() {
-+        base.kx_groups = vec![provider::kx_group::X25519].into();
-+    }
-     let client_config = Arc::new(
--        ClientConfig::builder(unsafe_plaintext_crypto_provider(provider::DEFAULT_PROVIDER))
-+        ClientConfig::builder(unsafe_plaintext_crypto_provider(base))
-             .dangerous()
-             // the recorded server flight staples an OCSP response
-             .with_custom_certificate_verifier(Arc::new(
+     match (version, super::provider_is_aws_lc_rs()) {
+         (ProtocolVersion::TLSv1_3, true) => NamedGroup::X25519MLKEM768,
+         _ => NamedGroup::secp384r1,
 diff --git a/rustls-test/tests/api/io.rs b/rustls-test/tests/api/io.rs
-index 66072c2..81d7cf2 100644
+index cb8fe5b..e941f7b 100644
 --- a/rustls-test/tests/api/io.rs
 +++ b/rustls-test/tests/api/io.rs
 @@ -1725,9 +1725,17 @@ fn client_handshake_flights() {
@@ -603,8 +588,73 @@ index ef58449..690cb8e 100644
              _ => panic!("unexpected secret type"),
          }
      }
+diff --git a/rustls-test/tests/api/kx.rs b/rustls-test/tests/api/kx.rs
+index 9359bcd..4b63e09 100644
+--- a/rustls-test/tests/api/kx.rs
++++ b/rustls-test/tests/api/kx.rs
+@@ -24,7 +24,7 @@ use rustls_test::{
+     transfer,
+ };
+ 
+-use super::{provider, provider_is_fips};
++use super::{provider, provider_is_fips, provider_is_scytale};
+ 
+ #[test]
+ fn test_client_config_keyshare() {
+@@ -387,13 +387,24 @@ fn test_client_key_shares_with_default_provider() {
+ 
+     static KX_SELECTOR: MockKxSelector = MockKxSelector {
+         calls: &[MockKxSelectCall {
+-            client: match provider_is_fips() {
+-                true => &[
++            client: match (provider_is_scytale(), provider_is_fips()) {
++                // rustls-scytale's order: ML-KEM-1024 the first
++                // post-quantum group, P-384 the first classical one.
++                (true, _) => &[
++                    OfferedKxGroup::new(provider::kx_group::MLKEM1024, true),
++                    OfferedKxGroup::new(provider::kx_group::SECP384R1MLKEM1024, false),
++                    OfferedKxGroup::new(provider::kx_group::X25519MLKEM768, false),
++                    OfferedKxGroup::new(provider::kx_group::SECP384R1, true),
++                    OfferedKxGroup::new(provider::kx_group::SECP521R1, false),
++                    OfferedKxGroup::new(provider::kx_group::SECP256R1, false),
++                    OfferedKxGroup::new(provider::kx_group::X25519, false),
++                ],
++                (false, true) => &[
+                     OfferedKxGroup::new(provider::kx_group::X25519MLKEM768, true),
+                     OfferedKxGroup::new(provider::kx_group::SECP384R1, true),
+                     OfferedKxGroup::new(provider::kx_group::SECP256R1, false),
+                 ],
+-                false => &[
++                (false, false) => &[
+                     OfferedKxGroup::new(provider::kx_group::X25519MLKEM768, true),
+                     OfferedKxGroup::new(provider::kx_group::SECP384R1, true),
+                     OfferedKxGroup::new(provider::kx_group::X25519, false),
+@@ -401,7 +412,10 @@ fn test_client_key_shares_with_default_provider() {
+                 ],
+             },
+             server: provider::DEFAULT_KX_GROUPS,
+-            return_value: Some(provider::kx_group::X25519MLKEM768),
++            return_value: Some(match provider_is_scytale() {
++                true => provider::kx_group::MLKEM1024,
++                false => provider::kx_group::X25519MLKEM768,
++            }),
+         }],
+         count: AtomicUsize::new(0),
+     };
+@@ -414,7 +428,10 @@ fn test_client_key_shares_with_default_provider() {
+         client
+             .negotiated_key_exchange_group()
+             .map(|kxg| kxg.name()),
+-        Some(NamedGroup::X25519MLKEM768)
++        Some(match provider_is_scytale() {
++            true => NamedGroup::MLKEM1024,
++            false => NamedGroup::X25519MLKEM768,
++        })
+     );
+     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+     KX_SELECTOR.assert_exhausted();
 diff --git a/rustls-test/tests/api/resolve.rs b/rustls-test/tests/api/resolve.rs
-index 6cf0a24..d64cd50 100644
+index 6cf0a24..3d23779 100644
 --- a/rustls-test/tests/api/resolve.rs
 +++ b/rustls-test/tests/api/resolve.rs
 @@ -23,7 +23,7 @@ use rustls_test::{
@@ -668,7 +718,7 @@ index 6cf0a24..d64cd50 100644
              vec![
                  SignatureScheme::ECDSA_NISTP384_SHA384,
                  SignatureScheme::ECDSA_NISTP256_SHA256,
-@@ -352,6 +372,43 @@ fn test_client_cert_resolve(
+@@ -352,6 +372,40 @@ fn test_client_cert_resolve(
  }
  
  fn default_signature_schemes(version: ProtocolVersion) -> Vec<SignatureScheme> {
@@ -686,10 +736,7 @@ index 6cf0a24..d64cd50 100644
 +            SignatureScheme::RSA_PSS_SHA384,
 +        ]);
 +        if tls13 {
-+            v.extend_from_slice(&[
-+                SignatureScheme::ML_DSA_65,
-+                SignatureScheme::ML_DSA_44,
-+            ]);
++            v.extend_from_slice(&[SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_44]);
 +        } else {
 +            v.push(SignatureScheme::RSA_PKCS1_SHA384);
 +        }
@@ -713,37 +760,34 @@ index 6cf0a24..d64cd50 100644
  
      v.extend_from_slice(&[
 diff --git a/rustls-test/tests/api/resume.rs b/rustls-test/tests/api/resume.rs
-index 4c783bf..a647d06 100644
+index 2854dfd..771b3c0 100644
 --- a/rustls-test/tests/api/resume.rs
 +++ b/rustls-test/tests/api/resume.rs
-@@ -204,6 +204,14 @@ fn resumption_combinations() {
+@@ -209,6 +209,11 @@ fn resumption_combinations() {
  }
  
  fn expected_kx_for_version(version: ProtocolVersion) -> NamedGroup {
 +    // rustls-scytale puts CNSA's groups first: ML-KEM-1024, and
 +    // P-384 where there is no post-quantum group.
-+    if super::provider_is_scytale() {
-+        return match version {
-+            ProtocolVersion::TLSv1_3 => NamedGroup::MLKEM1024,
-+            _ => NamedGroup::secp384r1,
-+        };
++    if super::provider_is_scytale() && version == ProtocolVersion::TLSv1_3 {
++        return NamedGroup::MLKEM1024;
 +    }
-     match (
-         version,
-         super::provider_is_aws_lc_rs(),
+     match (version, super::provider_is_aws_lc_rs()) {
+         (ProtocolVersion::TLSv1_3, true) => NamedGroup::X25519MLKEM768,
+         _ => NamedGroup::secp384r1,
 diff --git a/rustls-test/tests/key_log_file_env.rs b/rustls-test/tests/key_log_file_env.rs
-index add9fb0..acc32b4 100644
+index dcb8358..e53e6cb 100644
 --- a/rustls-test/tests/key_log_file_env.rs
 +++ b/rustls-test/tests/key_log_file_env.rs
-@@ -14,6 +14,7 @@ mod tests_with_ring {
-     mod tests;
- }
+@@ -3,6 +3,7 @@
+ use std::env;
+ use std::sync::Mutex;
  
 +#[cfg(feature = "aws-lc-rs")]
  #[path = "."]
  mod tests_with_aws_lc_rs {
      use super::serialized;
-@@ -24,6 +25,17 @@ mod tests_with_aws_lc_rs {
+@@ -13,6 +14,17 @@ mod tests_with_aws_lc_rs {
      mod tests;
  }
  

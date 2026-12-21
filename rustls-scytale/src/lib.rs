@@ -27,7 +27,10 @@
 //!   AES-128-CCM-8-SHA256 on request.
 //! - QUIC: every suite but AES-128-CCM-8 also protects QUIC packets
 //!   and their headers (RFC 9001), so rustls's QUIC support runs on
-//!   this provider. RFC 9001 forbids the 8-byte tag in QUIC.
+//!   this provider. RFC 9001 forbids the 8-byte tag in QUIC. rustls
+//!   protects QUIC's first packets with AES-128-GCM-SHA256's parts,
+//!   as RFC 9001 has it, and refuses QUIC to a provider without that
+//!   suite; every provider here that has TLS 1.3 lists it.
 //! - Key exchange: ML-KEM-1024 first, then SECP384R1MLKEM1024,
 //!   X25519MLKEM768, P-384, P-521, P-256 and X25519.
 //!   SECP256R1MLKEM768 and ML-KEM-768 are in [`ALL_KX_GROUPS`] for a
@@ -94,24 +97,27 @@
 //! # }
 //! ```
 //!
-//! The default client's first key share is ML-KEM-1024's, as CNSA
-//! 2.0 asks, and it sends a second, for X25519MLKEM768, which is the
-//! post-quantum group most servers have: see
-//! [`kx_group::MLKEM1024_WITH_X25519MLKEM768`].
+//! A client sends two key shares: ML-KEM-1024's first, CNSA 2.0's
+//! group, and P-384's, CNSA 1.0's, as the backup. Those are the
+//! first post-quantum group and the first classical one of this
+//! order, which is what rustls sends unless a program sets its own
+//! `ClientConfig::kx_selector`. A server with neither group asks for
+//! the one it wants, at the cost of a round trip.
 //!
 //! # CNSA only
 //!
 //! The default provider prefers CNSA and talks to everyone. Two
-//! others talk to no one else, for a client or a server alike:
+//! others are held to CNSA, for a client or a server alike, with one
+//! exception that the next paragraphs give:
 //!
-//! - [`CNSA2_PROVIDER`] is CNSA 2.0 alone: TLS 1.3, AES-256-GCM with
+//! - [`CNSA2_PROVIDER`] is CNSA 2.0: TLS 1.3, AES-256-GCM with
 //!   SHA-384, ML-KEM-1024, and ML-DSA-87 in the handshake and in
 //!   every certificate.
 //! - [`CNSA_PROVIDER`] adds what CNSA 1.0 allows: ECDH on P-384,
 //!   ECDSA on P-384 and RSA of 3072 or 4096 bits with SHA-384, and
 //!   TLS 1.2 with the two ECDHE suites of AES-256-GCM. A server on
-//!   it sets `PreferServerOrder` as above, to choose CNSA 2.0 when a
-//!   client offers both.
+//!   it sets `PreferServerOrder` for its key exchange as above, to
+//!   choose CNSA 2.0 when a client offers both.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -127,10 +133,42 @@
 //! ```
 //!
 //! Each refuses to load a key its profile does not sign with, and a
-//! handshake with a peer outside the profile fails. Neither profile
-//! allows 0-RTT, which rustls leaves off unless a program turns it
-//! on. Certificates that follow CNSA's profiles, and checking them
-//! for revocation, are the program's to arrange.
+//! handshake with a peer that lacks its groups, its signature
+//! algorithms, every suite it lists or, for [`CNSA2_PROVIDER`], TLS
+//! 1.3 fails. Neither profile allows 0-RTT, which rustls leaves off
+//! unless a program turns it on. Certificates that follow CNSA's
+//! profiles, and checking them for revocation, are the program's to
+//! arrange.
+//!
+//! The exception is TLS13_AES_128_GCM_SHA256, which neither profile
+//! allows and both providers list, last. QUIC protects its first
+//! packets with that suite's algorithms under keys anyone can derive
+//! (RFC 9001 section 5.2), and rustls refuses QUIC to a provider that
+//! does not list the suite. Listed, it is also offered and accepted
+//! for the connection's own traffic, over QUIC and over TCP, and no
+//! provider can prevent that: the choice is the server's.
+//!
+//! - A server sets [`ServerOrderWithoutTls13Aes128Gcm`], which never
+//!   chooses the suite and otherwise follows the server's order. A
+//!   client that offers nothing else is then refused. Without it
+//!   rustls follows the client's order, and a client that lists
+//!   AES-128-GCM first gets it.
+//! - A client offers the suite after AES-256-GCM, and rustls gives a
+//!   client no way to refuse the server's choice among what it
+//!   offered. A server that chooses AES-128-GCM gets it. A client
+//!   that must not go on reads `negotiated_cipher_suite()` when the
+//!   handshake is done, before it sends anything.
+//!
+//! ```
+//! # fn configure(mut config: rustls::ServerConfig) -> rustls::ServerConfig {
+//! use rustls::server::PreferServerOrder;
+//! use rustls_scytale::ServerOrderWithoutTls13Aes128Gcm;
+//!
+//! config.kx_selector = &PreferServerOrder;
+//! config.cipher_suite_selector = &ServerOrderWithoutTls13Aes128Gcm;
+//! # config
+//! # }
+//! ```
 //!
 //! # AES-CCM
 //!
@@ -213,6 +251,7 @@ mod tls12;
 mod tls13;
 mod verify;
 
+pub use tls13::ServerOrderWithoutTls13Aes128Gcm;
 pub use verify::{
     ALL_VERIFICATION_ALGS, CNSA_SIG_ALGS, CNSA2_SIG_ALGS, ECDSA_P256_SHA256,
     ECDSA_P256_SHA384, ECDSA_P256_SHA512, ECDSA_P384_SHA256, ECDSA_P384_SHA384,
@@ -255,13 +294,15 @@ pub const DEFAULT_TLS12_PROVIDER: CryptoProvider = CryptoProvider {
 /// The provider held to CNSA 2.0 (draft-becker-cnsa2-tls-profile):
 /// TLS 1.3 with AES-256-GCM and SHA-384, ML-KEM-1024, and ML-DSA-87
 /// for the handshake and every certificate. It loads no other kind
-/// of key, and a connection to a peer without all of these fails.
-/// See [CNSA only](crate#cnsa-only).
+/// of key, and a connection to a peer without TLS 1.3, ML-KEM-1024
+/// and ML-DSA-87 fails.
+///
+/// It also lists TLS13_AES_128_GCM_SHA256, last, which the profile
+/// does not allow: see [`CNSA_TLS13_CIPHER_SUITES`] for why, and
+/// [CNSA only](crate#cnsa-only) for what a program does about it.
 pub const CNSA2_PROVIDER: CryptoProvider = CryptoProvider {
     tls12_cipher_suites: Cow::Borrowed(&[]),
-    tls13_cipher_suites: Cow::Borrowed(&[
-        cipher_suite::TLS13_AES_256_GCM_SHA384,
-    ]),
+    tls13_cipher_suites: Cow::Borrowed(CNSA_TLS13_CIPHER_SUITES),
     kx_groups: Cow::Borrowed(&[kx_group::MLKEM1024]),
     signature_verification_algorithms: CNSA2_SIG_ALGS,
     key_provider: CNSA2_KEY_PROVIDER,
@@ -272,16 +313,15 @@ pub const CNSA2_PROVIDER: CryptoProvider = CryptoProvider {
 /// what [`CNSA2_PROVIDER`] has, then what RFC 9151 allows. That adds
 /// ECDH on P-384; ECDSA on P-384 and RSA of 3072 or 4096 bits, each
 /// with SHA-384; and TLS 1.2 with the ECDHE suites of AES-256-GCM.
-/// A connection to a peer with none of these fails. See
-/// [CNSA only](crate#cnsa-only).
+/// A connection to a peer with none of its groups or none of its
+/// signature algorithms fails. It lists TLS13_AES_128_GCM_SHA256 as
+/// [`CNSA2_PROVIDER`] does. See [CNSA only](crate#cnsa-only).
 pub const CNSA_PROVIDER: CryptoProvider = CryptoProvider {
     tls12_cipher_suites: Cow::Borrowed(&[
         cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     ]),
-    tls13_cipher_suites: Cow::Borrowed(&[
-        cipher_suite::TLS13_AES_256_GCM_SHA384,
-    ]),
+    tls13_cipher_suites: Cow::Borrowed(CNSA_TLS13_CIPHER_SUITES),
     kx_groups: Cow::Borrowed(&[kx_group::MLKEM1024, kx_group::SECP384R1]),
     signature_verification_algorithms: CNSA_SIG_ALGS,
     key_provider: CNSA_KEY_PROVIDER,
@@ -313,6 +353,23 @@ pub static DEFAULT_TLS13_CIPHER_SUITES: &[&Tls13CipherSuite] = &[
     cipher_suite::TLS13_AES_256_GCM_SHA384,
     cipher_suite::TLS13_AES_128_GCM_SHA256,
     cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// The TLS 1.3 suites of [`CNSA2_PROVIDER`] and [`CNSA_PROVIDER`]:
+/// AES-256-GCM with SHA-384, the one suite CNSA allows, and then
+/// AES-128-GCM with SHA-256, which it does not.
+///
+/// The second is there for QUIC. RFC 9001 section 5.2 protects a
+/// connection's first packets with AES-128-GCM and SHA-256 under
+/// keys derived from a public salt and the connection ID on the
+/// wire, so they keep nothing secret, and rustls takes those
+/// algorithms from this suite: a provider that does not list it is
+/// refused QUIC. rustls has no way to list a suite for that alone,
+/// so it is also offered and accepted for traffic: see
+/// [CNSA only](crate#cnsa-only).
+pub static CNSA_TLS13_CIPHER_SUITES: &[&Tls13CipherSuite] = &[
+    cipher_suite::TLS13_AES_256_GCM_SHA384,
+    cipher_suite::TLS13_AES_128_GCM_SHA256,
 ];
 
 /// Every TLS 1.3 suite here with a full-length tag: the defaults,
@@ -375,19 +432,18 @@ pub mod cipher_suite {
 /// The key exchange groups, one by one.
 pub mod kx_group {
     pub use crate::kx::{
-        MLKEM768, MLKEM1024, MLKEM1024_WITH_X25519MLKEM768, SECP256R1,
-        SECP256R1MLKEM768, SECP384R1, SECP384R1MLKEM1024, SECP521R1, X25519,
-        X25519MLKEM768,
+        MLKEM768, MLKEM1024, SECP256R1, SECP256R1MLKEM768, SECP384R1,
+        SECP384R1MLKEM1024, SECP521R1, X25519, X25519MLKEM768,
     };
 }
 
 /// The key exchange groups offered by default, in preference order.
 ///
 /// ML-KEM-1024 comes first, the one group CNSA 2.0 allows
-/// (draft-becker-cnsa2-tls-profile section 7.2), and its client sends
-/// a second share, for X25519MLKEM768, so that the many servers
-/// without ML-KEM-1024 still answer at once and with a post-quantum
-/// group: see [`kx_group::MLKEM1024_WITH_X25519MLKEM768`].
+/// (draft-becker-cnsa2-tls-profile section 7.2), and a client sends
+/// its share. It sends a second, for the first classical group,
+/// which is CNSA 1.0's P-384: that is rustls's choice of key shares,
+/// which a program changes with `ClientConfig::kx_selector`.
 ///
 /// The hybrids follow, the stronger first, ahead of every classical
 /// group: traffic recorded today can be decrypted once a quantum
@@ -397,7 +453,7 @@ pub mod kx_group {
 /// which it does not. That tail is all of TLS 1.2's order, where no
 /// post-quantum group exists.
 pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    kx_group::MLKEM1024_WITH_X25519MLKEM768,
+    kx_group::MLKEM1024,
     kx_group::SECP384R1MLKEM1024,
     kx_group::X25519MLKEM768,
     kx_group::SECP384R1,
@@ -410,7 +466,7 @@ pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
 /// those, with SECP256R1MLKEM768 and ML-KEM-768 alone after the
 /// other post-quantum groups.
 pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    kx_group::MLKEM1024_WITH_X25519MLKEM768,
+    kx_group::MLKEM1024,
     kx_group::SECP384R1MLKEM1024,
     kx_group::X25519MLKEM768,
     kx_group::SECP256R1MLKEM768,

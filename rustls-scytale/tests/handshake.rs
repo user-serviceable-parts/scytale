@@ -532,59 +532,52 @@ fn defaults_negotiate_cnsa2() {
 }
 
 /// A default client still reaches servers with none of CNSA: at
-/// once where the server has X25519MLKEM768, whose share the client
-/// also sent, and after one retry where it has only another group.
+/// once where the server has P-384, the group of the second share,
+/// and after one retry where it has only another group. A server
+/// with X25519MLKEM768 and no ML-KEM-1024 is one of those, and the
+/// group it settles on is still that post-quantum one, though it has
+/// P-384 too and holds a share for it.
 #[test]
 fn defaults_reach_servers_without_cnsa() {
+    use HandshakeKind::{Full, FullWithHelloRetryRequest as Retried};
     use provider::cipher_suite as cs;
     use provider::kx_group as kx;
     let defaults = Arc::new(provider::DEFAULT_PROVIDER);
-    for (suite, group, name, kind) in [
+    let aes128 = tls13(cs::TLS13_AES_128_GCM_SHA256);
+    let chacha = tls13(cs::TLS13_CHACHA20_POLY1305_SHA256);
+    let cases: [(_, &[&'static dyn SupportedKxGroup], _, _); 8] = [
+        (aes128, &[kx::X25519MLKEM768], "X25519MLKEM768", Retried),
         (
-            tls13(cs::TLS13_AES_128_GCM_SHA256),
-            kx::X25519MLKEM768,
+            aes128,
+            &[kx::SECP384R1, kx::X25519MLKEM768],
             "X25519MLKEM768",
-            HandshakeKind::Full,
+            Retried,
         ),
         (
-            tls13(cs::TLS13_CHACHA20_POLY1305_SHA256),
-            kx::SECP384R1MLKEM1024,
+            chacha,
+            &[kx::SECP384R1MLKEM1024],
             "secp384r1MLKEM1024",
-            HandshakeKind::FullWithHelloRetryRequest,
+            Retried,
         ),
-        (
-            tls13(cs::TLS13_AES_128_GCM_SHA256),
-            kx::SECP384R1,
-            "secp384r1",
-            HandshakeKind::FullWithHelloRetryRequest,
-        ),
-        (
-            tls13(cs::TLS13_AES_128_GCM_SHA256),
-            kx::SECP521R1,
-            "secp521r1",
-            HandshakeKind::FullWithHelloRetryRequest,
-        ),
-        (
-            tls13(cs::TLS13_CHACHA20_POLY1305_SHA256),
-            kx::X25519,
-            "X25519",
-            HandshakeKind::FullWithHelloRetryRequest,
-        ),
+        (aes128, &[kx::SECP384R1], "secp384r1", Full),
+        (aes128, &[kx::SECP521R1], "secp521r1", Retried),
+        (chacha, &[kx::X25519], "X25519", Retried),
         // TLS 1.2 has no retry: the server picks from the list.
         (
             tls12(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256),
-            kx::SECP256R1,
+            &[kx::SECP256R1],
             "secp256r1",
-            HandshakeKind::Full,
+            Full,
         ),
         (
             tls12(cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
-            kx::X25519,
+            &[kx::X25519],
             "X25519",
-            HandshakeKind::Full,
+            Full,
         ),
-    ] {
-        let server = limited(&[suite], &[group]);
+    ];
+    for (suite, groups, name, kind) in cases {
+        let server = limited(&[suite], groups);
         let server = Arc::new(server_config(&server, "rsa-2048", false));
         // A client new to the server: one that has met it sends the
         // share it chose last time.
@@ -666,7 +659,8 @@ const EARLY_DATA: u16 = 42;
 const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const TLS13_AES_256_GCM_SHA384: u16 = 0x1302;
 const MLKEM1024: u16 = 0x0202;
-const X25519MLKEM768: u16 = 0x11ec;
+const TLS13_AES_128_GCM_SHA256: u16 = 0x1301;
+const SECP384R1: u16 = 0x0018;
 const ML_DSA_87: u16 = 0x0906;
 
 fn hello(provider: CryptoProvider) -> Hello {
@@ -699,34 +693,198 @@ fn client_hello_puts_cnsa2_first() {
     }
 }
 
-/// The default client sends a second share, for X25519MLKEM768; a
-/// client held to CNSA sends the one.
+/// A client's key shares are ML-KEM-1024's and P-384's, CNSA 2.0's
+/// group and CNSA 1.0's: the first post-quantum group and the first
+/// classical one, which is what rustls sends. A client held to CNSA
+/// 2.0 has no classical group, and sends the one.
 #[test]
-fn second_key_share_is_the_defaults_alone() {
+fn key_shares_are_ml_kem_1024_and_p384() {
+    for provider in [provider::DEFAULT_PROVIDER, provider::CNSA_PROVIDER] {
+        assert_eq!(
+            hello(provider).key_shares(),
+            [(MLKEM1024, 1568), (SECP384R1, 97)]
+        );
+    }
     assert_eq!(
-        hello(provider::DEFAULT_PROVIDER).key_shares(),
-        [(MLKEM1024, 1568), (X25519MLKEM768, 1216)]
+        hello(provider::CNSA2_PROVIDER).key_shares(),
+        [(MLKEM1024, 1568)]
     );
-    for provider in [provider::CNSA_PROVIDER, provider::CNSA2_PROVIDER] {
-        assert_eq!(hello(provider).key_shares(), [(MLKEM1024, 1568)]);
+}
+
+/// rustls takes the protection of QUIC's first packets from
+/// AES-128-GCM-SHA256 and refuses QUIC to a provider without it.
+/// Every provider here lists it, the two held to CNSA included, and
+/// passes that check as a client and as a server.
+#[test]
+fn every_provider_passes_the_quic_check() {
+    for provider in [
+        provider::DEFAULT_PROVIDER,
+        provider::DEFAULT_TLS13_PROVIDER,
+        provider::CNSA_PROVIDER,
+        provider::CNSA2_PROVIDER,
+    ] {
+        let provider = Arc::new(provider);
+        let client = client_config(&provider, "ml-dsa-87", false);
+        let server = server_config(&provider, "ml-dsa-87", false);
+        for suite in [client.check_quic(), server.check_quic()] {
+            assert_eq!(
+                suite.unwrap().inner.common.suite,
+                CipherSuite::TLS13_AES_128_GCM_SHA256
+            );
+        }
     }
 }
 
-/// The strict providers offer what their profiles name and nothing
+/// Listing AES-128-GCM does not change what the providers held to
+/// CNSA agree on between themselves: AES-256-GCM, whichever is the
+/// client, with rustls's own choice of suite and with this crate's.
+#[test]
+fn cnsa_providers_negotiate_aes_256_gcm() {
+    let strict = [provider::CNSA_PROVIDER, provider::CNSA2_PROVIDER];
+    for client in &strict {
+        for server in &strict {
+            for with_selector in [false, true] {
+                let client = Arc::new(client.clone());
+                let mut server = server_config(
+                    &Arc::new(server.clone()),
+                    "ml-dsa-87",
+                    false,
+                );
+                if with_selector {
+                    server.cipher_suite_selector =
+                        &provider::ServerOrderWithoutTls13Aes128Gcm;
+                }
+                let mut pair = Pair::connect(
+                    &Arc::new(client_config(&client, "ml-dsa-87", false)),
+                    &Arc::new(server),
+                );
+                assert_eq!(
+                    settled(&pair),
+                    (
+                        "MLKEM1024".into(),
+                        "TLS13_AES_256_GCM_SHA384".into(),
+                        HandshakeKind::Full
+                    )
+                );
+                pair.exchange();
+            }
+        }
+    }
+}
+
+/// The error that ends a handshake, from whichever side found it.
+fn failure(client: ClientConfig, server: ServerConfig) -> rustls::Error {
+    let mut pair = Pair::start(&Arc::new(client), &Arc::new(server));
+    (0..4)
+        .find_map(|_| pair.round().err())
+        .expect("the handshake did not fail")
+}
+
+/// What listing AES-128-GCM costs a server held to CNSA, and what
+/// the crate's selector gives back.
+///
+/// Left with rustls's choice of suite, which follows the client's
+/// order, the server agrees to AES-128-GCM with a client that offers
+/// nothing else, and with one that lists it before AES-256-GCM.
+/// With `ServerOrderWithoutTls13Aes128Gcm` it refuses the first and
+/// takes AES-256-GCM with the second.
+#[test]
+fn cnsa_server_and_aes_128_gcm() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    use rustls::error::PeerIncompatible;
+    let aes128 = tls13(cs::TLS13_AES_128_GCM_SHA256);
+    let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
+    let only_128 = limited(&[aes128], &[kx::MLKEM1024]);
+    let prefers_128 = limited(&[aes128, aes256], &[kx::MLKEM1024]);
+    for strict in [provider::CNSA_PROVIDER, provider::CNSA2_PROVIDER] {
+        let strict = Arc::new(strict);
+        let server = |with_selector| {
+            let mut server = server_config(&strict, "ml-dsa-87", false);
+            if with_selector {
+                server.cipher_suite_selector =
+                    &provider::ServerOrderWithoutTls13Aes128Gcm;
+            }
+            server
+        };
+        let client = |provider| client_config(provider, "ml-dsa-87", false);
+
+        // rustls's choice: the client's first.
+        for other in [&only_128, &prefers_128] {
+            let pair = Pair::connect(
+                &Arc::new(client(other)),
+                &Arc::new(server(false)),
+            );
+            assert_eq!(settled(&pair).1, "TLS13_AES_128_GCM_SHA256");
+        }
+
+        // The selector's.
+        assert_eq!(
+            failure(client(&only_128), server(true)),
+            PeerIncompatible::NoCipherSuitesInCommon.into()
+        );
+        let mut pair = Pair::connect(
+            &Arc::new(client(&prefers_128)),
+            &Arc::new(server(true)),
+        );
+        assert_eq!(settled(&pair).1, "TLS13_AES_256_GCM_SHA384");
+        pair.exchange();
+    }
+}
+
+/// What listing AES-128-GCM costs a client held to CNSA: it offers
+/// the suite, last, and rustls gives a client no say once a server
+/// has chosen among what was offered. A server that has only
+/// AES-128-GCM, or has both and prefers it, gets it, and the
+/// handshake succeeds; the client learns of it from
+/// `negotiated_cipher_suite()`.
+#[test]
+fn cnsa_client_and_aes_128_gcm() {
+    use provider::cipher_suite as cs;
+    use provider::kx_group as kx;
+    let aes128 = tls13(cs::TLS13_AES_128_GCM_SHA256);
+    let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
+    let only_128 = limited(&[aes128], &[kx::MLKEM1024]);
+    let prefers_128 = limited(&[aes128, aes256], &[kx::MLKEM1024]);
+    for strict in [provider::CNSA_PROVIDER, provider::CNSA2_PROVIDER] {
+        let strict = Arc::new(strict);
+        let client = || Arc::new(client_config(&strict, "ml-dsa-87", false));
+
+        let server = server_config(&only_128, "ml-dsa-87", false);
+        let mut pair = Pair::connect(&client(), &Arc::new(server));
+        assert_eq!(pair.client.conn.negotiated_cipher_suite(), Some(aes128));
+        pair.exchange();
+
+        // A server with both follows the client's order unless told
+        // to follow its own.
+        let server = server_config(&prefers_128, "ml-dsa-87", false);
+        let pair = Pair::connect(&client(), &Arc::new(server));
+        assert_eq!(pair.client.conn.negotiated_cipher_suite(), Some(aes256));
+        let mut server = server_config(&prefers_128, "ml-dsa-87", false);
+        server.cipher_suite_selector = &PreferServerOrder;
+        let pair = Pair::connect(&client(), &Arc::new(server));
+        assert_eq!(pair.client.conn.negotiated_cipher_suite(), Some(aes128));
+    }
+}
+
+/// The strict providers offer what their profiles name and, last
+/// among the TLS 1.3 suites, the AES-128-GCM that QUIC needs; nothing
 /// else.
 #[test]
-fn cnsa_providers_offer_only_cnsa() {
+fn cnsa_providers_offer_cnsa_and_the_quic_suite() {
     const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
     const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
     const RSA_PKCS1_SHA384: u16 = 0x0501;
-    const SECP384R1: u16 = 0x0018;
     const ECDHE_ECDSA_AES_256_GCM_SHA384: u16 = 0xc02c;
     const ECDHE_RSA_AES_256_GCM_SHA384: u16 = 0xc030;
     // rustls adds the renegotiation signal to a TLS 1.2 offer.
     const EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 
     let hello2 = hello(provider::CNSA2_PROVIDER);
-    assert_eq!(hello2.suites, [TLS13_AES_256_GCM_SHA384]);
+    assert_eq!(
+        hello2.suites,
+        [TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256]
+    );
     assert_eq!(hello2.list(SUPPORTED_GROUPS), [MLKEM1024]);
     assert_eq!(hello2.list(SIGNATURE_ALGORITHMS), [ML_DSA_87]);
 
@@ -735,6 +893,7 @@ fn cnsa_providers_offer_only_cnsa() {
         hello1.suites,
         [
             TLS13_AES_256_GCM_SHA384,
+            TLS13_AES_128_GCM_SHA256,
             ECDHE_ECDSA_AES_256_GCM_SHA384,
             ECDHE_RSA_AES_256_GCM_SHA384,
             EMPTY_RENEGOTIATION_INFO_SCSV,
@@ -754,7 +913,8 @@ fn cnsa_providers_offer_only_cnsa() {
 
 /// The provider held to CNSA 2.0 connects to itself, resumes, and
 /// refuses every peer that lacks one part of the profile, as client
-/// and as server.
+/// and as server, but a peer whose suite is AES-128-GCM: that one is
+/// `cnsa_server_and_aes_128_gcm`'s and `cnsa_client_and_aes_128_gcm`'s.
 #[test]
 fn cnsa2_only() {
     use provider::cipher_suite as cs;
@@ -782,7 +942,6 @@ fn cnsa2_only() {
     // version.
     let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
     let lacking = [
-        limited(&[tls13(cs::TLS13_AES_128_GCM_SHA256)], &[kx::MLKEM1024]),
         limited(
             &[tls13(cs::TLS13_CHACHA20_POLY1305_SHA256)],
             &[kx::MLKEM1024],
@@ -842,7 +1001,8 @@ fn cnsa2_only() {
 
 /// The provider held to CNSA 2.0 and 1.0 connects with each key
 /// either profile allows, over TLS 1.3 and, for CNSA 1.0's keys,
-/// TLS 1.2; and refuses what neither allows.
+/// TLS 1.2; and refuses what neither allows, AES-128-GCM in TLS 1.3
+/// apart.
 #[test]
 fn cnsa_only() {
     use provider::cipher_suite as cs;
@@ -909,7 +1069,10 @@ fn cnsa_only() {
     // Suites and groups neither allows.
     let aes256 = tls13(cs::TLS13_AES_256_GCM_SHA384);
     for other in [
-        limited(&[tls13(cs::TLS13_AES_128_GCM_SHA256)], &[kx::SECP384R1]),
+        limited(
+            &[tls13(cs::TLS13_CHACHA20_POLY1305_SHA256)],
+            &[kx::SECP384R1],
+        ),
         limited(&[aes256], &[kx::X25519MLKEM768]),
         limited(&[aes256], &[kx::SECP384R1MLKEM1024]),
         limited(&[aes256], &[kx::SECP521R1]),
@@ -968,12 +1131,14 @@ fn server_order_prefers_cnsa() {
     server.kx_selector = &PreferServerOrder;
     server.cipher_suite_selector = &PreferServerOrder;
     let mut pair = Pair::connect(&client(), &Arc::new(server));
+    // No retry: this client's shares are for its first classical
+    // group and its first post-quantum one, which is ML-KEM-1024.
     assert_eq!(
         settled(&pair),
         (
             "MLKEM1024".into(),
             "TLS13_AES_256_GCM_SHA384".into(),
-            HandshakeKind::FullWithHelloRetryRequest
+            HandshakeKind::Full
         )
     );
     pair.exchange();
