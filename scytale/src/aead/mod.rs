@@ -40,7 +40,7 @@
 //! [`Nonces`] rules out; where uniqueness cannot be promised,
 //! [`GcmSiv`] survives a repeat at the cost of a second pass over the
 //! message. [`ChaCha20Poly1305`] is as strong as [`Gcm`] and, on a
-//! processor without AES instructions, several times faster while
+//! processor without AES instructions, more than twice as fast while
 //! leaking nothing through the cache; with them, [`Gcm`] is the
 //! faster. [`XChaCha20Poly1305`] is [`ChaCha20Poly1305`] with a
 //! 192-bit nonce, wide enough to draw at random, at the price of one

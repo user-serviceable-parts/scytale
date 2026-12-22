@@ -44,7 +44,7 @@
 //! # Compared with GCM
 //!
 //! The same job, and as strong. Without AES instructions this is
-//! several times the speed of GCM and, unlike a table-driven AES,
+//! more than twice the speed of GCM and, unlike a table-driven AES,
 //! leaks nothing through the cache, which is why it is the usual
 //! choice on processors without them. With those instructions GCM
 //! is the faster.

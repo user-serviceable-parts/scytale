@@ -549,10 +549,11 @@ predictable branch.
 Which implementation that is is not a choice a caller makes. The
 implementations are private: hardware instructions where the processor
 has them, otherwise constant-time portable code. There is a
-table-driven AES in the crate that is about eighty percent faster
-than the constant-time portable one, and it is not chosen unless the
-program asks, because it indexes tables with bytes derived from the
-key and so leaks the key to an attacker who can measure cache timing.
+table-driven AES in the crate that is faster than the constant-time
+portable one, by about a fifth encrypting and a half decrypting, and
+it is not chosen unless the program asks, because it indexes tables
+with bytes derived from the key and so leaks the key to an attacker
+who can measure cache timing.
 An application that runs nothing untrusted beside it may add
 `Feature::Isolated` to its context, which admits it below any AES
 instructions the processor has; see the `features` module.
@@ -583,8 +584,9 @@ dropped, as it always was, and the generator wipes its state.
 ## Speed
 
 ChaCha20-Poly1305 is the one to reach for where the processor has no
-AES instructions: there it is several times faster than any AES here,
-which is what it is for.
+AES instructions: there it is more than twice as fast as any AES
+here, and several times with a vector unit to run on, which is what
+it is for.
 
 Every construction, every implementation of each, and the key
 agreement, signature and post-quantum operations can be measured.

@@ -20,10 +20,10 @@ are tested.
 
 | | |
 | --- | --- |
-| Date | 2026-11-29 |
-| Server | `demo.acvts.nist.gov`, session 791228 |
-| Result | 88 vector sets, 88 passed |
-| Commit | `94dd339` |
+| Date | 2026-12-22 |
+| Server | `demo.acvts.nist.gov`, session 795720 |
+| Result | 86 vector sets, 86 passed |
+| Commit | `41063eb` |
 
 ## Operating environment
 
@@ -54,17 +54,17 @@ are tested.
 | ACVP-AES-OFB |  | 1.0 | passed |
 | ACVP-AES-XPN |  | 1.0 | passed |
 | ACVP-AES-XTS |  | 2.0 | passed |
-| HMAC-SHA2-224 |  | 1.0 | passed |
-| HMAC-SHA2-256 |  | 1.0 | passed |
-| HMAC-SHA2-384 |  | 1.0 | passed |
-| HMAC-SHA2-512 |  | 1.0 | passed |
-| HMAC-SHA2-512/224 |  | 1.0 | passed |
-| HMAC-SHA2-512/256 |  | 1.0 | passed |
-| HMAC-SHA3-224 |  | 1.0 | passed |
-| HMAC-SHA3-256 |  | 1.0 | passed |
-| HMAC-SHA3-384 |  | 1.0 | passed |
-| HMAC-SHA3-512 |  | 1.0 | passed |
-| HMAC-SHA-1 |  | 1.0 | passed |
+| HMAC-SHA-1 |  | 2.0 | passed |
+| HMAC-SHA2-224 |  | 2.0 | passed |
+| HMAC-SHA2-256 |  | 2.0 | passed |
+| HMAC-SHA2-384 |  | 2.0 | passed |
+| HMAC-SHA2-512 |  | 2.0 | passed |
+| HMAC-SHA2-512/224 |  | 2.0 | passed |
+| HMAC-SHA2-512/256 |  | 2.0 | passed |
+| HMAC-SHA3-224 |  | 2.0 | passed |
+| HMAC-SHA3-256 |  | 2.0 | passed |
+| HMAC-SHA3-384 |  | 2.0 | passed |
+| HMAC-SHA3-512 |  | 2.0 | passed |
 | PBKDF |  | 1.0 | passed |
 | SHA2-224 |  | 1.0 | passed |
 | SHA2-256 |  | 1.0 | passed |
@@ -76,8 +76,8 @@ are tested.
 | SHA3-256 |  | 2.0 | passed |
 | SHA3-384 |  | 2.0 | passed |
 | SHA3-512 |  | 2.0 | passed |
-| SHAKE-128 |  | 1.0 | passed |
-| SHAKE-256 |  | 1.0 | passed |
+| SHAKE-128 |  | FIPS202 | passed |
+| SHAKE-256 |  | FIPS202 | passed |
 | CMAC-AES |  | 1.0 | passed |
 | DetECDSA | sigGen | FIPS186-5 | passed |
 | ECDSA | keyGen | FIPS186-5 | passed |
@@ -109,7 +109,7 @@ are tested.
 | RSA | sigVer | FIPS186-4 | passed |
 | RSA | sigVer | FIPS186-5 | passed |
 | RSA | signaturePrimitive | 2.0 | passed |
-| RSA | decryptionPrimitive | 1.0 | passed |
+| RSA | decryptionPrimitive | Sp800-56Br2 | passed |
 | SLH-DSA | keyGen | FIPS205 | passed |
 | SLH-DSA | sigGen | FIPS205 | passed |
 | SLH-DSA | sigVer | FIPS205 | passed |
@@ -120,10 +120,8 @@ are tested.
 | XECDH | keyGen | RFC7748 | passed |
 | cSHAKE-128 |  | 1.0 | passed |
 | cSHAKE-256 |  | 1.0 | passed |
-| ctrDRBG |  | 1.0 | passed |
-| hashDRBG |  | 1.0 | passed |
+| ctrDRBG |  | SP800-90Ar1 | passed |
 | hashDRBG |  | SP800-90Ar1 | passed |
-| hmacDRBG |  | 1.0 | passed |
 | hmacDRBG |  | SP800-90Ar1 | passed |
 | kdf-components | ansix9.63 | 1.0 | passed |
 
