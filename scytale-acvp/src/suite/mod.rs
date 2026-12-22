@@ -244,6 +244,94 @@ pub static SUITES: &[Suite] = &[
     plain("ACVP-HMAC-SHA3-384-1.0", "HMAC-SHA3-384", hmac::answer, 975),
     plain("ACVP-HMAC-SHA3-512-1.0", "HMAC-SHA3-512", hmac::answer, 975),
     plain("HMAC-SHA-1-1.0", "HMAC-SHA-1", hmac::answer, 975),
+    rev(
+        "HMAC-SHA-1-2.0",
+        "HMAC-SHA-1",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-224-2.0",
+        "HMAC-SHA2-224",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-256-2.0",
+        "HMAC-SHA2-256",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-384-2.0",
+        "HMAC-SHA2-384",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-512-2.0",
+        "HMAC-SHA2-512",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-512-224-2.0",
+        "HMAC-SHA2-512/224",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA2-512-256-2.0",
+        "HMAC-SHA2-512/256",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA3-224-2.0",
+        "HMAC-SHA3-224",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA3-256-2.0",
+        "HMAC-SHA3-256",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA3-384-2.0",
+        "HMAC-SHA3-384",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
+    rev(
+        "HMAC-SHA3-512-2.0",
+        "HMAC-SHA3-512",
+        None,
+        "2.0",
+        hmac::answer,
+        150,
+    ),
     plain("ACVP-PBKDF-1.0", "PBKDF", pbkdf::answer, 50),
     plain("ACVP-SHA2-224-1.0", "SHA2-224", sha::answer, 517),
     plain("ACVP-SHA2-256-1.0", "SHA2-256", sha::answer, 517),
@@ -285,6 +373,22 @@ pub static SUITES: &[Suite] = &[
     ),
     plain("ACVP-SHAKE-128-1.0", "SHAKE-128", shake::answer, 1905),
     plain("ACVP-SHAKE-256-1.0", "SHAKE-256", shake::answer, 1661),
+    rev(
+        "SHAKE-128-FIPS202",
+        "SHAKE-128",
+        None,
+        "FIPS202",
+        shake::answer,
+        269,
+    ),
+    rev(
+        "SHAKE-256-FIPS202",
+        "SHAKE-256",
+        None,
+        "FIPS202",
+        shake::answer,
+        237,
+    ),
     plain("CMAC-AES-1.0", "CMAC-AES", cmac_aes::answer, 756),
     checked(
         "DetECDSA-SigGen-FIPS186-5",
@@ -543,6 +647,14 @@ pub static SUITES: &[Suite] = &[
         90,
     ),
     rev(
+        "RSA-DecryptionPrimitive-Sp800-56Br2",
+        "RSA",
+        Some("decryptionPrimitive"),
+        "Sp800-56Br2",
+        rsa_primitive::answer,
+        90,
+    ),
+    rev(
         "RSA-decryptionPrimitive-1.0",
         "RSA",
         Some("decryptionPrimitive"),
@@ -613,6 +725,14 @@ pub static SUITES: &[Suite] = &[
     plain("cSHAKE-128-1.0", "cSHAKE-128", cshake::answer, 101),
     plain("cSHAKE-256-1.0", "cSHAKE-256", cshake::answer, 101),
     plain("ctrDRBG-1.0", "ctrDRBG", ctr_drbg::answer, 60),
+    rev(
+        "ctrDRBG-SP800-90Ar1",
+        "ctrDRBG",
+        None,
+        "SP800-90Ar1",
+        ctr_drbg::answer,
+        60,
+    ),
     plain("hashDRBG-1.0", "hashDRBG", hash_drbg::answer, 330),
     rev(
         "hashDRBG-SP800-90Ar1",
@@ -701,9 +821,11 @@ const fn aes(
 /// Every suite's registration, keyed by its vendored directory: the
 /// capability object the server is sent, limited to what the drivers
 /// answer. A suite without one is checked offline only: the server
-/// has dropped it (XTS 1.0, superseded by 2.0, and FF3-1), though its
-/// sample file is still worth answering, or it is a saved session,
-/// whose suite is registered under the sample file's directory.
+/// has dropped it, as it drops a revision once a later one replaces
+/// it (XTS, HMAC, SHAKE, the three DRBGs and the RSA decryption
+/// primitive at 1.0) and as it dropped FF3-1, though its sample file
+/// is still worth answering, or it is a saved session, whose suite
+/// is registered under the sample file's directory.
 const REGISTRATIONS: &str = include_str!("../../registrations.json");
 
 /// The registration of `suite`, or `None` for a suite the server no

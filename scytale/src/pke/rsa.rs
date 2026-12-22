@@ -544,8 +544,9 @@ impl<'a> PrivateKeyRef<'a> {
         scratch: &mut [u64],
     ) -> Result<(), Error> {
         // The scheme owns this check everywhere else; the primitive
-        // has no scheme above it, so it makes the check itself.
-        if !self.raw.public().in_range(ciphertext)
+        // has no scheme above it, so it makes the check itself, and
+        // makes the one SP 800-56B gives the primitive.
+        if !self.raw.public().in_decryption_range(ciphertext)
             || out.len() != self.modulus_len()
         {
             return Err(Error::DecryptionFailed);
@@ -1005,11 +1006,12 @@ impl PrivateKey {
     /// implementing a scheme it does not cover, or driving the
     /// component test suites that exercise the primitive on its own.
     ///
-    /// Returns [`Error::DecryptionFailed`] when the ciphertext is at
-    /// or above the modulus, or either buffer is not the modulus
-    /// length. As everywhere else in the crate, a result computed
-    /// through the primes is checked with the public exponent before
-    /// it is returned.
+    /// Returns [`Error::DecryptionFailed`] when the ciphertext is not
+    /// strictly between 1 and `n - 1`, the range SP 800-56B revision
+    /// 2 gives the primitive in section 7.1.2, or either buffer is
+    /// not the modulus length. As everywhere else in the crate, a
+    /// result computed through the primes is checked with the public
+    /// exponent before it is returned.
     pub fn decrypt_primitive(
         &self,
         ciphertext: &[u8],
@@ -1509,7 +1511,36 @@ mod tests {
         let mut under = n;
         under[255] -= 1;
         assert!(public.encrypt_primitive(&under, &mut out).is_ok());
-        assert!(key.decrypt_primitive(&under, &mut out).is_ok());
+    }
+
+    /// The decryption primitive takes only what lies strictly
+    /// between 1 and `n - 1`: the ends of that range are the first
+    /// and last it accepts, and the values beyond them are refused.
+    #[test]
+    fn decryption_primitive_keeps_to_its_range() {
+        let key = key2048();
+        let n = unhex::<256>(N2048);
+        let mut out = [0u8; 256];
+        let mut one = [0u8; 256];
+        one[255] = 1;
+        let mut two = [0u8; 256];
+        two[255] = 2;
+        // The test modulus is odd, so its last byte takes these
+        // steps without a borrow.
+        assert!(n[255] >= 3);
+        let mut last = n;
+        last[255] -= 1;
+        let mut inside = n;
+        inside[255] -= 2;
+        for refused in [[0u8; 256], one, last] {
+            assert_eq!(
+                key.decrypt_primitive(&refused, &mut out),
+                Err(Error::DecryptionFailed)
+            );
+        }
+        for accepted in [two, inside] {
+            assert!(key.decrypt_primitive(&accepted, &mut out).is_ok());
+        }
     }
 
     /// OAEP is built on the primitive: undoing the transport by hand

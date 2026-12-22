@@ -101,8 +101,8 @@ answers, and for LMS a saved session of NIST's demo server beside
 them. The drivers that answer them live in the repository's
 `scytale-acvp` crate, which runs them offline against those files
 and online against NIST's servers through the ACVP protocol; it is
-not a CAVP validation, and scytale has none. The ACVP corpus is 93
-suites holding 85,434 cases, and every case this build can run
+not a CAVP validation, and scytale has none. The ACVP corpus is 108
+suites holding 87,740 cases, and every case this build can run
 is run; the Monte Carlo groups chain a thousand cipher calls per
 case, with the key re-derived at each step. Every implementation is
 put through the whole vector set for its primitive, at every key

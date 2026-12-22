@@ -14,9 +14,18 @@
 //! derived here from the primes, as the library derives it when it
 //! makes a key. The vendored file names it.
 //!
-//! `RSA-decryptionPrimitive` hands over ciphertexts and asks for each
-//! one's key and plaintext, or a refusal when the ciphertext is at or
-//! above the modulus. The server's prompt names no key, and says how
+//! `RSA-decryptionPrimitive` comes in two revisions. Sp800-56Br2,
+//! which the server issues, is the signature suite's twin: each case
+//! names a private key in one of the two forms and a ciphertext, and
+//! asks for the plaintext, or a refusal when the ciphertext is not
+//! strictly between 1 and the modulus less one, which is the range
+//! SP 800-56B revision 2 gives the primitive. The refusal is the
+//! library's own; the driver only reports it.
+//!
+//! Revision 1.0, whose sample file is still answered offline, hands
+//! over ciphertexts and asks for each one's key and plaintext, or a
+//! refusal when the ciphertext is at or above the modulus. Its
+//! prompt names no key, and says how
 //! many of the group's ciphertexts must be refused: the client picks
 //! the keys, so the client decides. The largest ciphertexts are the
 //! ones to refuse, and a key is generated for an entry until its
@@ -32,7 +41,7 @@
 use super::{answer_groups, answer_tests};
 use crate::profile::Profile;
 use crate::support::{
-    Error, Rng, hex, hex_value, int, list, opt_hex, opt_int, text,
+    Error, Rng, hex, hex_value, int, list, opt_hex, opt_int, opt_text, text,
     unknown_test_type,
 };
 use scytale::Random;
@@ -52,16 +61,59 @@ pub fn answer(
         "decryptionPrimitive" => false,
         other => return Err(Error::new(format!("mode {other}"))),
     };
+    // Revision 1.0 of the decryption suite names no key; every later
+    // one does.
+    let keyed = opt_text(doc, "revision") != Some("1.0");
     answer_groups(doc, |group| {
         if text(group, "testType")? != "AFT" {
             return Err(unknown_test_type(group));
         }
         if signature {
             answer_tests(group, |t| signature_case(group, t, profile))
+        } else if keyed {
+            answer_tests(group, |t| decryption_case(group, t, profile))
         } else {
             decryption_group(group, rng, profile)
         }
     })
+}
+
+/// The private key a case names, of the type `$Key`, in the form its
+/// group names, checked against the group's width.
+macro_rules! named_key {
+    ($Key:ident, $group:expr, $t:expr, $profile:expr) => {{
+        let (group, t, profile) = ($group, $t, $profile);
+        let n = hex(t, "n")?;
+        let e = hex(t, "e")?;
+        let key = match text(group, "keyMode")? {
+            "standard" => {
+                Ok($Key::try_new(profile.ctx(), &n, &e, &hex(t, "d")?)?)
+            }
+            "crt" => Ok($Key::try_new_crt(
+                profile.ctx(),
+                &n,
+                &e,
+                &match opt_hex(t, "d")? {
+                    Some(d) => d,
+                    None => private_exponent(&hex(t, "p")?, &hex(t, "q")?, &e)?,
+                },
+                &hex(t, "p")?,
+                &hex(t, "q")?,
+                &hex(t, "dmp1")?,
+                &hex(t, "dmq1")?,
+                &hex(t, "iqmp")?,
+            )?),
+            other => Err(Error::new(format!("keyMode {other}"))),
+        }?;
+        let modulo = int(group, "modulo")?;
+        if key.bits() as u64 != modulo {
+            return Err(Error::new(format!(
+                "a {}-bit modulus in a {modulo}-bit group",
+                key.bits()
+            )));
+        }
+        key
+    }};
 }
 
 /// One signature-primitive case. The primitives run on the key's
@@ -72,35 +124,7 @@ fn signature_case(
     t: &Value,
     profile: &Profile,
 ) -> Result<Value, Error> {
-    let n = hex(t, "n")?;
-    let e = hex(t, "e")?;
-    let key = match text(group, "keyMode")? {
-        "standard" => {
-            Ok(PrivateKey::try_new(profile.ctx(), &n, &e, &hex(t, "d")?)?)
-        }
-        "crt" => Ok(PrivateKey::try_new_crt(
-            profile.ctx(),
-            &n,
-            &e,
-            &match opt_hex(t, "d")? {
-                Some(d) => d,
-                None => private_exponent(&hex(t, "p")?, &hex(t, "q")?, &e)?,
-            },
-            &hex(t, "p")?,
-            &hex(t, "q")?,
-            &hex(t, "dmp1")?,
-            &hex(t, "dmq1")?,
-            &hex(t, "iqmp")?,
-        )?),
-        other => Err(Error::new(format!("keyMode {other}"))),
-    }?;
-    let modulo = int(group, "modulo")?;
-    if key.bits() as u64 != modulo {
-        return Err(Error::new(format!(
-            "a {}-bit modulus in a {modulo}-bit group",
-            key.bits()
-        )));
-    }
+    let key = named_key!(PrivateKey, group, t, profile);
 
     let message = hex(t, "message")?;
     let len = key.modulus_len();
@@ -122,6 +146,36 @@ fn signature_case(
         return Err(Error::new("the signature does not round trip"));
     }
     Ok(json!({ "testPassed": true, "signature": hex_value(&signature) }))
+}
+
+/// One decryption-primitive case under the key it names. Whether a
+/// ciphertext is refused is the library's decision alone: the driver
+/// passes it everything that fits the key's length.
+fn decryption_case(
+    group: &Value,
+    t: &Value,
+    profile: &Profile,
+) -> Result<Value, Error> {
+    let key = named_key!(PkePrivateKey, group, t, profile);
+    let len = key.modulus_len();
+    let Some(ct) = aligned(&hex(t, "ct")?, len) else {
+        return Ok(json!({ "testPassed": false }));
+    };
+    let mut pt = vec![0u8; len];
+    match key.decrypt_primitive(&ct, &mut pt) {
+        Ok(()) => {}
+        Err(scytale::Error::DecryptionFailed) => {
+            return Ok(json!({ "testPassed": false }));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    // The public direction must undo it, as for a signature.
+    let mut back = vec![0u8; len];
+    key.public_key().encrypt_primitive(&pt, &mut back)?;
+    if back != ct {
+        return Err(Error::new("the plaintext does not round trip"));
+    }
+    Ok(json!({ "testPassed": true, "pt": hex_value(&pt) }))
 }
 
 /// How many keys are tried for one entry before giving up on a
@@ -575,10 +629,11 @@ mod tests {
     #[test]
     fn decryption_without_a_key_generates_one() {
         let ctx = scytale::Context::default();
-        let low = format!("{:0>512}", "01");
+        let low = format!("{:0>512}", "02");
         let high = "FF".repeat(256);
         let doc = json!({
             "mode": "decryptionPrimitive",
+            "revision": "1.0",
             "testGroups": [{
                 "tgId": 1, "testType": "AFT", "modulo": 2048,
                 "tests": [{"tcId": 1, "resultsArray": [
@@ -611,6 +666,43 @@ mod tests {
         assert_eq!(to_hex(&back), low);
     }
 
+    /// A keyed case is refused at 0, 1 and the modulus less one, and
+    /// at the modulus and above, and answered inside that range,
+    /// under a key in either form.
+    #[test]
+    fn keyed_decryption_keeps_to_the_range() {
+        let doc = super::super::vendored(
+            find("RSA-DecryptionPrimitive-Sp800-56Br2")[0],
+        );
+        let profile = Profile::default();
+        let mut seen = 0;
+        for group in list(&doc, "testGroups").unwrap() {
+            let t = &list(group, "tests").unwrap()[0];
+            let n = hex(t, "n").unwrap();
+            let mut last = n.clone();
+            *last.last_mut().unwrap() -= 1;
+            let mut inside = last.clone();
+            *inside.last_mut().unwrap() -= 1;
+            let cases = [
+                (vec![0], false),
+                (vec![1], false),
+                (vec![2], true),
+                (inside, true),
+                (last, false),
+                (n, false),
+            ];
+            for (ct, passes) in cases {
+                let mut t = t.clone();
+                t["ct"] = hex_value(&ct);
+                let answered = decryption_case(group, &t, &profile).unwrap();
+                assert_eq!(answered["testPassed"], passes, "{ct:02x?}");
+                assert_eq!(answered.get("pt").is_some(), passes);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 36);
+    }
+
     /// The group says how many entries to refuse: the largest
     /// ciphertexts, under keys whose moduli fall on the right side.
     #[test]
@@ -619,12 +711,13 @@ mod tests {
         // every modulus it can make, and two they cannot.
         let doc = json!({
             "mode": "decryptionPrimitive",
+            "revision": "1.0",
             "testGroups": [{
                 "tgId": 1, "testType": "AFT", "modulo": 2048,
                 "totalTestCases": 4, "totalFailingCases": 2,
                 "tests": [{"tcId": 1, "resultsArray": [
                     {"cipherText": "FE".repeat(256)},
-                    {"cipherText": format!("{:0>512}", "01")},
+                    {"cipherText": format!("{:0>512}", "03")},
                     {"cipherText": "FF".repeat(256)},
                     {"cipherText": format!("{:0>512}", "02")},
                 ]}],

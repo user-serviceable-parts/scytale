@@ -400,196 +400,6 @@
     ],
     "dataUnitLenMatchesPayload": false
   },
-  "ACVP-HMAC-SHA2-224-1.0": {
-    "algorithm": "HMAC-SHA2-224",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA2-256-1.0": {
-    "algorithm": "HMAC-SHA2-256",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA2-384-1.0": {
-    "algorithm": "HMAC-SHA2-384",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA2-512-1.0": {
-    "algorithm": "HMAC-SHA2-512",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA2-512-224-1.0": {
-    "algorithm": "HMAC-SHA2-512/224",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA2-512-256-1.0": {
-    "algorithm": "HMAC-SHA2-512/256",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA3-224-1.0": {
-    "algorithm": "HMAC-SHA3-224",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA3-256-1.0": {
-    "algorithm": "HMAC-SHA3-256",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA3-384-1.0": {
-    "algorithm": "HMAC-SHA3-384",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
-  "ACVP-HMAC-SHA3-512-1.0": {
-    "algorithm": "HMAC-SHA3-512",
-    "revision": "1.0",
-    "conformances": [],
-    "keyLen": [
-      {
-        "min": 8,
-        "max": 2048,
-        "increment": 8
-      }
-    ],
-    "macLen": [
-      {
-        "min": 80,
-        "max": 160,
-        "increment": 8
-      }
-    ]
-  },
   "ACVP-PBKDF-1.0": {
     "algorithm": "PBKDF",
     "revision": "1.0",
@@ -809,38 +619,6 @@
       8
     ]
   },
-  "ACVP-SHAKE-128-1.0": {
-    "algorithm": "SHAKE-128",
-    "revision": "1.0",
-    "conformances": [],
-    "inBit": true,
-    "outBit": true,
-    "inEmpty": true,
-    "outputLen": [
-      {
-        "min": 128,
-        "max": 4096,
-        "increment": 1
-      }
-    ],
-    "performLargeDataTest": []
-  },
-  "ACVP-SHAKE-256-1.0": {
-    "algorithm": "SHAKE-256",
-    "revision": "1.0",
-    "conformances": [],
-    "inBit": true,
-    "outBit": true,
-    "inEmpty": true,
-    "outputLen": [
-      {
-        "min": 128,
-        "max": 4096,
-        "increment": 1
-      }
-    ],
-    "performLargeDataTest": []
-  },
   "CMAC-AES-1.0": {
     "algorithm": "CMAC-AES",
     "revision": "1.0",
@@ -1029,9 +807,9 @@
       "ED-448"
     ]
   },
-  "HMAC-SHA-1-1.0": {
+  "HMAC-SHA-1-2.0": {
     "algorithm": "HMAC-SHA-1",
-    "revision": "1.0",
+    "revision": "2.0",
     "conformances": [],
     "keyLen": [
       {
@@ -1044,6 +822,273 @@
       {
         "min": 80,
         "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-224-2.0": {
+    "algorithm": "HMAC-SHA2-224",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-256-2.0": {
+    "algorithm": "HMAC-SHA2-256",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-384-2.0": {
+    "algorithm": "HMAC-SHA2-384",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-512-2.0": {
+    "algorithm": "HMAC-SHA2-512",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-512-224-2.0": {
+    "algorithm": "HMAC-SHA2-512/224",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA2-512-256-2.0": {
+    "algorithm": "HMAC-SHA2-512/256",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA3-224-2.0": {
+    "algorithm": "HMAC-SHA3-224",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA3-256-2.0": {
+    "algorithm": "HMAC-SHA3-256",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA3-384-2.0": {
+    "algorithm": "HMAC-SHA3-384",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
+        "increment": 8
+      }
+    ]
+  },
+  "HMAC-SHA3-512-2.0": {
+    "algorithm": "HMAC-SHA3-512",
+    "revision": "2.0",
+    "conformances": [],
+    "keyLen": [
+      {
+        "min": 8,
+        "max": 2048,
+        "increment": 8
+      }
+    ],
+    "macLen": [
+      {
+        "min": 80,
+        "max": 160,
+        "increment": 8
+      }
+    ],
+    "msgLen": [
+      {
+        "min": 0,
+        "max": 1024,
         "increment": 8
       }
     ]
@@ -1744,6 +1789,23 @@
       "ML-KEM-1024"
     ]
   },
+  "RSA-DecryptionPrimitive-Sp800-56Br2": {
+    "algorithm": "RSA",
+    "mode": "decryptionPrimitive",
+    "revision": "Sp800-56Br2",
+    "conformances": [],
+    "keyFormat": [
+      "standard",
+      "crt"
+    ],
+    "modulo": [
+      2048,
+      3072,
+      4096
+    ],
+    "pubExpMode": "fixed",
+    "fixedPubExp": "010001"
+  },
   "RSA-KeyGen-FIPS186-5": {
     "algorithm": "RSA",
     "mode": "keyGen",
@@ -2138,10 +2200,43 @@
     ],
     "pubExpMode": "fixed"
   },
-  "RSA-decryptionPrimitive-1.0": {
-    "algorithm": "RSA",
-    "mode": "decryptionPrimitive",
-    "revision": "1.0"
+  "SHAKE-128-FIPS202": {
+    "algorithm": "SHAKE-128",
+    "revision": "FIPS202",
+    "conformances": [],
+    "messageLength": [
+      {
+        "min": 0,
+        "max": 65536,
+        "increment": 1
+      }
+    ],
+    "outputLen": [
+      {
+        "min": 128,
+        "max": 4096,
+        "increment": 1
+      }
+    ]
+  },
+  "SHAKE-256-FIPS202": {
+    "algorithm": "SHAKE-256",
+    "revision": "FIPS202",
+    "conformances": [],
+    "messageLength": [
+      {
+        "min": 0,
+        "max": 65536,
+        "increment": 1
+      }
+    ],
+    "outputLen": [
+      {
+        "min": 128,
+        "max": 4096,
+        "increment": 1
+      }
+    ]
   },
   "SLH-DSA-keyGen-FIPS205": {
     "algorithm": "SLH-DSA",
@@ -2414,9 +2509,9 @@
       }
     ]
   },
-  "ctrDRBG-1.0": {
+  "ctrDRBG-SP800-90Ar1": {
     "algorithm": "ctrDRBG",
-    "revision": "1.0",
+    "revision": "SP800-90Ar1",
     "conformances": [],
     "predResistanceEnabled": [
       true,
@@ -2439,7 +2534,11 @@
         "additionalInputLen": [
           384
         ],
-        "returnedBitsLen": 4096
+        "returnedBitsLen": [
+          320,
+          4096
+        ],
+        "counterFieldLen": 128
       },
       {
         "mode": "AES-256",
@@ -2456,206 +2555,11 @@
         "additionalInputLen": [
           384
         ],
-        "returnedBitsLen": 4096
-      }
-    ]
-  },
-  "hashDRBG-1.0": {
-    "algorithm": "hashDRBG",
-    "revision": "1.0",
-    "conformances": [],
-    "predResistanceEnabled": [
-      true,
-      false
-    ],
-    "reseedImplemented": true,
-    "capabilities": [
-      {
-        "mode": "SHA-1",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          800
+        "returnedBitsLen": [
+          320,
+          4096
         ],
-        "nonceLen": [
-          160
-        ],
-        "persoStringLen": [
-          640
-        ],
-        "additionalInputLen": [
-          480
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-384",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1920
-        ],
-        "nonceLen": [
-          384
-        ],
-        "persoStringLen": [
-          1536
-        ],
-        "additionalInputLen": [
-          1152
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          2560
-        ],
-        "nonceLen": [
-          512
-        ],
-        "persoStringLen": [
-          2048
-        ],
-        "additionalInputLen": [
-          1536
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512/224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512/256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-384",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1920
-        ],
-        "nonceLen": [
-          384
-        ],
-        "persoStringLen": [
-          1536
-        ],
-        "additionalInputLen": [
-          1152
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-512",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          2560
-        ],
-        "nonceLen": [
-          512
-        ],
-        "persoStringLen": [
-          2048
-        ],
-        "additionalInputLen": [
-          1536
-        ],
-        "returnedBitsLen": 4096
+        "counterFieldLen": 128
       }
     ]
   },
@@ -2888,205 +2792,6 @@
           512,
           768
         ]
-      }
-    ]
-  },
-  "hmacDRBG-1.0": {
-    "algorithm": "hmacDRBG",
-    "revision": "1.0",
-    "conformances": [],
-    "predResistanceEnabled": [
-      true,
-      false
-    ],
-    "reseedImplemented": true,
-    "capabilities": [
-      {
-        "mode": "SHA-1",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          800
-        ],
-        "nonceLen": [
-          160
-        ],
-        "persoStringLen": [
-          640
-        ],
-        "additionalInputLen": [
-          480
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-384",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1920
-        ],
-        "nonceLen": [
-          384
-        ],
-        "persoStringLen": [
-          1536
-        ],
-        "additionalInputLen": [
-          1152
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          2560
-        ],
-        "nonceLen": [
-          512
-        ],
-        "persoStringLen": [
-          2048
-        ],
-        "additionalInputLen": [
-          1536
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512/224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA2-512/256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-224",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1120
-        ],
-        "nonceLen": [
-          224
-        ],
-        "persoStringLen": [
-          896
-        ],
-        "additionalInputLen": [
-          672
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-256",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1280
-        ],
-        "nonceLen": [
-          256
-        ],
-        "persoStringLen": [
-          1024
-        ],
-        "additionalInputLen": [
-          768
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-384",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          1920
-        ],
-        "nonceLen": [
-          384
-        ],
-        "persoStringLen": [
-          1536
-        ],
-        "additionalInputLen": [
-          1152
-        ],
-        "returnedBitsLen": 4096
-      },
-      {
-        "mode": "SHA3-512",
-        "derFuncEnabled": false,
-        "entropyInputLen": [
-          2560
-        ],
-        "nonceLen": [
-          512
-        ],
-        "persoStringLen": [
-          2048
-        ],
-        "additionalInputLen": [
-          1536
-        ],
-        "returnedBitsLen": 4096
       }
     ]
   },

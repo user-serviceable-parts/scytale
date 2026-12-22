@@ -75,7 +75,7 @@ forgotten.
 ## 3. Check what the READMEs claim
 
 - The ACVP case count in `scytale/README.md` ("The ACVP corpus is
-  93 suites holding M cases") is hand-maintained and counts the cases
+  108 suites holding M cases") is hand-maintained and counts the cases
   the drivers answer and compare, once per suite, after every
   documented skip. Step 4 checks it from CI's logs.
 - Every speed figure in `scytale/README.md` and the shim's README
@@ -131,8 +131,8 @@ release build, under the operating environment's own profile: the
 kernels this processor is given by default, and no others. Every
 kernel has answered its vectors in CI; the session is the library
 as it runs here, judged by NIST. It is a real session and not a
-sample one because only a real one can pass the RSA decryption
-primitive, for the reason `scytale-acvp/README.md` gives:
+sample one: the server keeps its answers to itself, as it does for a
+validation:
 
 ```sh
 cargo build --release -p scytale-acvp
