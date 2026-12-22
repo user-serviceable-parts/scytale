@@ -340,6 +340,27 @@ impl<'a> Public<'a> {
         limbs::less_than(value, self.n()) != 0
     }
 
+    /// Whether `input`, of exactly [`modulus_len`](Self::modulus_len)
+    /// bytes, is a ciphertext the decryption primitive of SP 800-56B
+    /// revision 2, section 7.1.2, accepts: strictly between 1 and
+    /// `n - 1`. The three values it adds to the refusals, 0, 1 and
+    /// `n - 1`, decrypt to themselves under every key.
+    pub(crate) fn in_decryption_range(&self, input: &[u8]) -> bool {
+        if input.len() != self.modulus_len() {
+            return false;
+        }
+        let mut value = [0u64; limbs(MAX_BITS)];
+        let value = &mut value[..self.layout.limbs];
+        limbs::from_be_bytes(input, value);
+        let mut top = [0u64; limbs(MAX_BITS)];
+        let top = &mut top[..self.layout.limbs];
+        top.copy_from_slice(self.n());
+        // The modulus is odd, so clearing its low bit is `n - 1`.
+        top[0] &= !1;
+        let above_one = value[0] > 1 || !limbs::is_zero(&value[1..]);
+        above_one && limbs::less_than(value, top) != 0
+    }
+
     /// The public operation, `out = input^e mod n`, over
     /// representatives of the modulus length; the input must be in
     /// range, which the caller has checked with its own error.

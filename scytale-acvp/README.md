@@ -151,21 +151,24 @@ signatures offer the pure external interface only. The AES-CTR DRBG is
 AES-256 only. RSA keyGen is registered for the one method the library
 has, random probable primes under the exponent 65537, at 2048 to 8192
 bits; NIST's sample file has no such group, so that suite is checked
-offline by its own test and online by the server. XTS 1.0 and FF3-1 have
-no registration: the demo server no longer maps them, XTS having moved
-to revision 2.0, so their sample files are checked offline only. The
-saved LMS session has none either, being the same three suites as the
-LMS sample files.
+offline by its own test and online by the server.
 
-The RSA decryption primitive asks the client to refuse a given number
-of the ciphertexts it hands over, which is honest only when the
-ciphertext is at or above the client's own modulus. The library's
-primes carry their top two bits, so its moduli sit in the upper seven
-sixteenths of their width, and a sample session, which draws the
-ciphertexts to refuse from the whole upper half, can hand over one
-that no key of the library's making can refuse; the driver reports
-that rather than refusing falsely. A real session draws them with
-the top two bits set and passes.
+The demo server drops a revision once a later one replaces it, and a
+suite it has dropped has no registration: its sample file is still
+answered offline, and the session registers the revision that took
+its place. Those are XTS 1.0, replaced by 2.0; HMAC 1.0, by 2.0;
+SHAKE 1.0, by FIPS202; ctrDRBG, hashDRBG and hmacDRBG 1.0, by
+SP800-90Ar1; and the RSA decryption primitive 1.0, by Sp800-56Br2.
+FF3-1 was dropped with nothing in its place. The saved LMS session
+has no registration either, being the same three suites as the LMS
+sample files.
+
+The RSA decryption primitive, at Sp800-56Br2, names a private key
+with each ciphertext and expects a refusal when the ciphertext is
+not strictly between 1 and the modulus less one, the range SP 800-56B
+revision 2 gives the primitive. The library's primitive makes that
+check itself, and the driver reports what it says. It is registered
+under the exponent 65537, the only one the library generates.
 
 ## The transport
 

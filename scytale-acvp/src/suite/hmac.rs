@@ -1,10 +1,12 @@
-//! ACVP-HMAC 1.0 over SHA-1, SHA-2 and SHA-3, through [`Hmac`] and
-//! the [`Mac`] trait. One driver serves every variant; the algorithm
-//! name chooses the hash.
+//! HMAC over SHA-1, SHA-2 and SHA-3, through [`Hmac`] and the [`Mac`]
+//! trait. One driver serves every variant, the algorithm name
+//! choosing the hash, and both revisions: 2.0, which the server
+//! issues, names the tag's length on each case, and 1.0, whose
+//! sample files are still answered offline, on the group.
 
 use super::{answer_groups, answer_tests};
 use crate::profile::Profile;
-use crate::support::{Error, hex, hex_value, int, text, unknown_test_type};
+use crate::support::{Error, hex, hex_value, opt_int, text, unknown_test_type};
 use scytale::BlockType;
 use scytale::Random;
 use scytale::hash::Hash;
@@ -49,8 +51,14 @@ fn answer_as<H: Hash + Clone + BlockType>(
         if text(group, "testType")? != "AFT" {
             return Err(unknown_test_type(group));
         }
-        let mac_bytes = int(group, "macLen")? as usize / 8;
         answer_tests(group, |t| {
+            let mac_bits = opt_int(t, "macLen")
+                .or_else(|| opt_int(group, "macLen"))
+                .ok_or_else(|| Error::new("no macLen"))?;
+            if mac_bits % 8 != 0 {
+                return Err(Error::new("macLen is not whole bytes"));
+            }
+            let mac_bytes = mac_bits as usize / 8;
             let key = hex(t, "key")?;
             let mut mac = Hmac::<H>::new(profile.ctx(), &key);
             let msg = hex(t, "msg")?;

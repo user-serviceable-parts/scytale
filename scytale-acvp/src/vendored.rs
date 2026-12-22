@@ -270,16 +270,17 @@ const MCT: u64 = 50;
 /// Whether the cases of a group of `suite` share a key the driver
 /// generates once for the group and answers at the group's level, so
 /// that the group must be answered whole: RSA and LMS signing, and
-/// the RSA decryption primitive, whose generated key serves case
-/// after case. Every other driver answers a case from that case
+/// revision 1.0 of the RSA decryption primitive, whose generated key
+/// serves case after case. Every other driver answers a case from that case
 /// alone, or from a key the file gives the group, and where a group
 /// has a key of the driver's making, ECDSA's or EdDSA's when the file
 /// gives none, it is drawn first from the fixed generator, so every
 /// one of the group's units draws the same one.
 fn shares_a_key(suite: &Suite) -> bool {
     matches!(
-        (suite.algorithm, suite.mode),
-        ("RSA" | "LMS", Some("sigGen")) | ("RSA", Some("decryptionPrimitive"))
+        (suite.algorithm, suite.mode, suite.revision),
+        ("RSA" | "LMS", Some("sigGen"), _)
+            | ("RSA", Some("decryptionPrimitive"), "1.0")
     )
 }
 
@@ -910,9 +911,16 @@ mod tests {
         let rsa = units(suite_of("RSA", Some("sigGen")), &doc);
         assert_eq!(rsa.len(), 1);
         assert_eq!((rsa[0].case, rsa[0].weight), (None, 2));
-        let primitive =
-            units(suite_of("RSA", Some("decryptionPrimitive")), &doc);
-        assert_eq!(primitive.len(), 1);
+        let primitive = |directory: &str| {
+            let suite = SUITES
+                .iter()
+                .position(|s| s.directory == directory)
+                .expect("registered");
+            units(suite, &doc).len()
+        };
+        assert_eq!(primitive("RSA-decryptionPrimitive-1.0"), 1);
+        // The later revision names a key with each case.
+        assert_eq!(primitive("RSA-DecryptionPrimitive-Sp800-56Br2"), 2);
         // The file gives ECDSA's key, or else every unit draws the same
         // one first, so its cases are split.
         assert_eq!(units(suite_of("ECDSA", Some("sigGen")), &doc).len(), 2);

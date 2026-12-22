@@ -1,4 +1,7 @@
-//! ctrDRBG 1.0, answered through [`CtrDrbg`].
+//! ctrDRBG, answered through [`CtrDrbg`], in both revisions:
+//! SP800-90Ar1, which the server issues, and 1.0, whose sample file
+//! is still answered offline. The newer one names the width of the
+//! counter field, which the older took to be the whole block.
 //!
 //! The generator is not generic over a block cipher the way the modes
 //! are: it is AES-256 and nothing else. The AES underneath is the
@@ -25,15 +28,20 @@
 //! ways of making a seed, instantiation, reseeding, generation with
 //! and without additional input, and the state update after every
 //! request. The other key sizes and TDES are skipped, and say so,
-//! since the library offers only AES-256.
+//! since the library offers only AES-256, and so is a counter field
+//! narrower than the block, since the library's counter is the whole
+//! block.
 
 use super::{answer_groups, answer_tests, skip};
 use crate::profile::Profile;
 use crate::support::{
-    Error, NoEntropy, flag, hex, hex_value, int, list, opt_text, text,
+    Error, NoEntropy, flag, hex, hex_value, int, list, opt_int, opt_text, text,
     unknown_test_type,
 };
 use scytale::Context;
+
+/// The counter field the library has: the whole block, in bits.
+const COUNTER_FIELD: u64 = 128;
 use scytale::Random;
 use scytale::random::{CtrDrbg, MIN_SEED};
 use serde_json::{Value, json};
@@ -49,6 +57,11 @@ pub fn answer(
         }
         if text(group, "mode")? != "AES-256" {
             return skip(group, "not AES-256");
+        }
+        if opt_int(group, "counterFieldLen").unwrap_or(COUNTER_FIELD)
+            != COUNTER_FIELD
+        {
+            return skip(group, "a counter field narrower than the block");
         }
         let bits = int(group, "returnedBitsLen")? as usize;
         let derivation = flag(group, "derFunc")?;

@@ -1,11 +1,20 @@
-//! ACVP-SHAKE 1.0, through the [`BitXof`] trait: the one-shot test,
-//! the variable output test, and a Monte Carlo test whose output
-//! length wanders.
+//! SHAKE, through the [`BitXof`] trait. The FIPS202 revision, which
+//! the server issues, has the one-shot test alone, each case naming
+//! its own output length. Revision 1.0, whose sample files are still
+//! answered offline, adds the variable output test and a Monte Carlo
+//! test whose output length wanders.
+//!
+//! The two write an output that is not whole bytes differently. Both
+//! keep the last byte's low bits, which are the first FIPS 202
+//! numbers; 1.0 leaves them where they are, and FIPS202 moves them to
+//! the top of the byte.
 
 use super::sha::{Family, Message};
 use super::{answer_groups, answer_tests};
 use crate::profile::Profile;
-use crate::support::{Error, hex_value, int, text, unknown_test_type};
+use crate::support::{
+    Error, hex_value, int, opt_text, text, unknown_test_type,
+};
 use scytale::Random;
 use scytale::hash::sha3::{Shake128, Shake256};
 use scytale::hash::{BitXof, XofReader};
@@ -27,6 +36,7 @@ fn answer_as<X: BitXof + Clone>(
     doc: &Value,
     profile: &Profile,
 ) -> Result<Value, Error> {
+    let raised = opt_text(doc, "revision") == Some("FIPS202");
     answer_groups(doc, |group| {
         match text(group, "testType")? {
             "AFT" | "VOT" => answer_tests(group, |t| {
@@ -41,6 +51,9 @@ fn answer_as<X: BitXof + Clone>(
                     (out.last_mut(), !bits.is_multiple_of(8))
                 {
                     *last &= (1u8 << (bits % 8)) - 1;
+                    if raised {
+                        *last <<= 8 - bits % 8;
+                    }
                 }
                 Ok(json!({ "md": hex_value(&out), "outLen": bits }))
             }),
